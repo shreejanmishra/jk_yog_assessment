@@ -1,25 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { BrowserRouter, Navigate, Route, Routes, useNavigate } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { WifiOff } from 'lucide-react';
-import { SignInModal } from './components/layout/SignInModal';
 import { BookingPage } from './pages/BookingPage';
+import { FindMyTicketPage } from './pages/FindMyTicketPage';
 import { LandingPage } from './pages/LandingPage';
-import { MyBookingsPage } from './pages/MyBookingsPage';
-import { MyContributionsPage } from './pages/MyContributionsPage';
-import { MyDetailsPage } from './pages/MyDetailsPage';
 import { SimulatedGatewayPage } from './pages/SimulatedGatewayPage';
-import { useAuthStore } from './stores/auth-store';
+import { TicketAccessPage } from './pages/TicketAccessPage';
 
 function AppShell(): React.ReactElement {
-  const navigate = useNavigate();
-  const hydrateSession = useAuthStore((s) => s.hydrateSession);
   const [offline, setOffline] = useState<boolean>(
     typeof navigator !== 'undefined' ? !navigator.onLine : false,
   );
-
-  useEffect(() => {
-    void hydrateSession();
-  }, [hydrateSession]);
 
   useEffect(() => {
     const onOffline = (): void => setOffline(true);
@@ -37,9 +28,9 @@ function AppShell(): React.ReactElement {
       {offline && (
         <div
           role="status"
-          className="bg-[#EF1F1F]/25 border-b border-[#EF1F1F] px-4 py-2 text-center text-xs font-semibold text-[#FF7A7A] flex items-center justify-center gap-2"
+          className="flex items-center justify-center gap-2 border-b border-error bg-error/20 px-4 py-2 text-center text-xs font-semibold text-error-on-dark"
         >
-          <WifiOff className="h-4 w-4 text-[#EF1F1F]" />
+          <WifiOff className="h-4 w-4 text-error" />
           <span>You appear to be offline. Your booking draft is safely preserved in this tab.</span>
         </div>
       )}
@@ -48,21 +39,10 @@ function AppShell(): React.ReactElement {
         <Route path="/" element={<LandingPage />} />
         <Route path="/book" element={<BookingPage />} />
         <Route path="/pay/:bookingId" element={<SimulatedGatewayPage />} />
-        <Route path="/me/details" element={<MyDetailsPage />} />
-        <Route path="/me/contributions" element={<MyContributionsPage />} />
-        <Route path="/me/bookings" element={<MyBookingsPage />} />
+        <Route path="/find-ticket" element={<FindMyTicketPage />} />
+        <Route path="/ticket-access/:token" element={<TicketAccessPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
-
-      <SignInModal
-        onSignedIn={() => {
-          const redirect = sessionStorage.getItem('su_post_login_redirect');
-          if (redirect) {
-            sessionStorage.removeItem('su_post_login_redirect');
-            navigate(redirect);
-          }
-        }}
-      />
     </>
   );
 }

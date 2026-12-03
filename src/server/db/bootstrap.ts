@@ -1,46 +1,6 @@
 import type pg from 'pg';
 import { DEFAULT_CATALOG, DEFAULT_PROMOS, EVENT_METADATA } from '@domain/index';
 
-export const DEMO_PROFILE = {
-  email: 'devotee@radhakrishnatemple.net',
-  emailNormalized: 'devotee@radhakrishnatemple.net',
-  fullName: 'Shreejan Mishra',
-  phone: '+1 469-795-9130',
-} as const;
-
-export const SEEDED_CONTRIBUTIONS = [
-  {
-    title: 'Annadanam Community Meal Seva',
-    organization: 'Radha Krishna Temple · Allen, TX',
-    category: 'seva',
-    amountCents: 10100,
-    contributedOn: '2026-10-20',
-    summary:
-      'Sponsored freshly prepared sattvic prasad meals served to 250+ visitors during Diwali Mahotsav.',
-    impactBadge: '250+ Meals Served',
-  },
-  {
-    title: 'Bal-Mukund Youth Education Scholarship Fund',
-    organization: 'JKYog Charitable Initiatives',
-    category: 'charity',
-    amountCents: 15100,
-    contributedOn: '2026-08-26',
-    summary:
-      'Supported value-based cultural workshops, books, and learning kits for children during Janmashtami.',
-    impactBadge: 'Youth Education',
-  },
-  {
-    title: 'Health & Wellness Free Yoga Camp Volunteer',
-    organization: 'Dallas–Fort Worth Community Outreach',
-    category: 'event',
-    amountCents: null,
-    contributedOn: '2026-06-21',
-    summary:
-      'Contributed 12 volunteer hours coordinating registration, hydration desks, and senior citizen seating.',
-    impactBadge: '12 Volunteer Hours',
-  },
-] as const;
-
 const SCHEMA_DDL = `
 DO $$ BEGIN
   CREATE TYPE product_category AS ENUM ('admission', 'extra');
@@ -83,55 +43,8 @@ DO $$ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 DO $$ BEGIN
-  CREATE TYPE contribution_category AS ENUM ('charity', 'seva', 'event');
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-
-DO $$ BEGIN
   CREATE TYPE email_status AS ENUM ('pending', 'sent', 'failed');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-
-CREATE TABLE IF NOT EXISTS users (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  email TEXT NOT NULL,
-  email_normalized TEXT NOT NULL UNIQUE,
-  full_name TEXT NOT NULL,
-  phone TEXT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS auth_otps (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  email_normalized TEXT NOT NULL,
-  code_hash TEXT NOT NULL,
-  expires_at TIMESTAMPTZ NOT NULL,
-  consumed_at TIMESTAMPTZ,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS auth_otps_email_idx ON auth_otps (email_normalized);
-
-CREATE TABLE IF NOT EXISTS user_sessions (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  token_hash TEXT NOT NULL UNIQUE,
-  expires_at TIMESTAMPTZ NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS contributions (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID REFERENCES users(id) ON DELETE SET NULL,
-  email_normalized TEXT NOT NULL,
-  title TEXT NOT NULL,
-  organization TEXT NOT NULL,
-  category contribution_category NOT NULL,
-  amount_cents INTEGER,
-  contributed_on TEXT NOT NULL,
-  summary TEXT NOT NULL,
-  impact_badge TEXT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS contributions_email_idx ON contributions (email_normalized);
 
 CREATE TABLE IF NOT EXISTS events (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -199,7 +112,6 @@ CREATE TABLE IF NOT EXISTS bookings (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   reference TEXT NOT NULL UNIQUE,
   event_id UUID NOT NULL REFERENCES events(id),
-  user_id UUID REFERENCES users(id) ON DELETE SET NULL,
   mode booking_mode NOT NULL,
   status booking_status NOT NULL DEFAULT 'pending_payment',
   booker_full_name TEXT NOT NULL,
@@ -307,6 +219,20 @@ CREATE TABLE IF NOT EXISTS email_outbox (
   sent_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS ticket_recovery_tokens (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  token_hash TEXT NOT NULL UNIQUE,
+  email_normalized TEXT NOT NULL,
+  phone_last4 TEXT NOT NULL,
+  delivery_channel TEXT NOT NULL,
+  booking_ids JSONB NOT NULL,
+  simulated_sms_body TEXT,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ticket_recovery_tokens_hash_idx ON ticket_recovery_tokens (token_hash);
+CREATE INDEX IF NOT EXISTS ticket_recovery_tokens_expires_idx ON ticket_recovery_tokens (expires_at);
 `;
 
 let bootstrapPromise: Promise<void> | null = null;
@@ -458,49 +384,6 @@ export async function seedDatabase(
             promo.maxUses,
             promo.usedCount,
             promo.isActive,
-          ],
-        );
-      }
-    }
-
-    // 4. Upsert demo user & sample contributions
-    const userRes = await client.query<{ id: string }>(
-      `INSERT INTO users (email, email_normalized, full_name, phone)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (email_normalized) DO UPDATE SET
-         full_name = EXCLUDED.full_name
-       RETURNING id`,
-      [
-        DEMO_PROFILE.email,
-        DEMO_PROFILE.emailNormalized,
-        DEMO_PROFILE.fullName,
-        DEMO_PROFILE.phone,
-      ],
-    );
-    const demoUserId = userRes.rows[0]!.id;
-
-    const existingContribs = await client.query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count FROM contributions WHERE email_normalized = $1`,
-      [DEMO_PROFILE.emailNormalized],
-    );
-    if (Number(existingContribs.rows[0]?.count ?? '0') === 0) {
-      for (const c of SEEDED_CONTRIBUTIONS) {
-        await client.query(
-          `INSERT INTO contributions (
-             user_id, email_normalized, title, organization, category,
-             amount_cents, contributed_on, summary, impact_badge
-           )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-          [
-            demoUserId,
-            DEMO_PROFILE.emailNormalized,
-            c.title,
-            c.organization,
-            c.category,
-            c.amountCents,
-            c.contributedOn,
-            c.summary,
-            c.impactBadge,
           ],
         );
       }

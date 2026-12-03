@@ -2,12 +2,10 @@ import QRCode from 'qrcode';
 import type pg from 'pg';
 import type {
   BookingDetailResponseDTO,
-  ContributionCardDTO,
   CreateBookingResponseDTO,
   IssuedPassDTO,
   QuoteLineDTO,
   SimulatedEmailResponseDTO,
-  UserProfileDTO,
 } from '@contract/index';
 import {
   cents,
@@ -32,12 +30,7 @@ import {
   type PromoDiscountType,
   type PromoParticipant,
 } from '@domain/index';
-import {
-  DEMO_PROFILE,
-  ensureBootstrapped,
-  SEEDED_CONTRIBUTIONS,
-  seedDatabase,
-} from '../db/bootstrap';
+import { ensureBootstrapped, seedDatabase } from '../db/bootstrap';
 import type { StoredEmailAttachment } from '../db/schema';
 import { renderConfirmationEmail } from '../email/confirmation-template';
 import {
@@ -52,8 +45,17 @@ import {
   generateInvoiceNumber,
   generatePassCode,
   generateSimulatedMessageId,
+  maskEmailAddress,
+  maskPhoneLast4,
 } from '../lib/reference';
-import type { BookingDataStore, ConfirmPaymentInput, CreateHoldInput } from './types';
+import type {
+  BookingDataStore,
+  ConfirmPaymentInput,
+  CreateHoldInput,
+  RequestTicketRecoveryInput,
+  RequestTicketRecoveryResult,
+  TicketRecoveryLookupResult,
+} from './types';
 
 const SELLER_EIN = '47-1928374 (501(c)(3) Tax-Exempt)';
 
@@ -211,6 +213,10 @@ export class PostgresDataStore implements BookingDataStore {
     try {
       await client.query('BEGIN');
       const released = await releaseExpiredInTx(client, now);
+      await client.query(
+        `DELETE FROM ticket_recovery_tokens WHERE expires_at < ($1::timestamptz - interval '24 hours')`,
+        [now.toISOString()],
+      );
       await client.query('COMMIT');
       return released;
     } catch (err) {
@@ -550,18 +556,17 @@ export class PostgresDataStore implements BookingDataStore {
 
       const bookingRes = await client.query<{ id: string }>(
         `INSERT INTO bookings (
-           reference, event_id, user_id, mode, status,
+           reference, event_id, mode, status,
            booker_full_name, booker_email, booker_email_normalized, booker_phone, booker_age,
            promo_code_id, promo_code_text,
            subtotal_cents, discount_cents, total_cents, currency,
            payment_method, idempotency_key, request_hash, hold_expires_at, confirmed_at
          )
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'USD',$16,$17,$18,$19,$20)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'USD',$15,$16,$17,$18,$19)
          RETURNING id`,
         [
           reference,
           eventRow.id,
-          input.userId,
           input.mode,
           status,
           input.booker.fullName.trim(),
@@ -923,7 +928,7 @@ export class PostgresDataStore implements BookingDataStore {
       );
 
       const lineRows = await client.query<{
-        product_code: string;
+        product_code: ProductCode;
         label: string;
         event_date: string | null;
         quantity: number;
@@ -1071,7 +1076,7 @@ export class PostgresDataStore implements BookingDataStore {
         [bookingId],
       ),
       this.pool.query<{
-        product_code: string;
+        product_code: ProductCode;
         label: string;
         event_date: string | null;
         quantity: number;
@@ -1238,275 +1243,241 @@ export class PostgresDataStore implements BookingDataStore {
     };
   }
 
-  async createOrRefreshOtp(params: {
-    email: string;
-    codeHash: string;
-    expiresAt: Date;
-  }): Promise<void> {
+  async requestTicketRecovery(
+    input: RequestTicketRecoveryInput,
+  ): Promise<RequestTicketRecoveryResult | null> {
     await this.ready();
-    const norm = normalizeEmail(params.email);
-    await this.pool.query(
-      `INSERT INTO auth_otps (email_normalized, code_hash, expires_at)
-       VALUES ($1, $2, $3)`,
-      [norm, params.codeHash, params.expiresAt.toISOString()],
-    );
-  }
+    const emailNorm = normalizeEmail(input.email);
 
-  private async ensureDefaultContributionsForUser(
-    userId: string,
-    emailNorm: string,
-  ): Promise<void> {
-    const existing = await this.pool.query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count FROM contributions WHERE email_normalized = $1`,
-      [emailNorm],
-    );
-    if (Number(existing.rows[0]?.count ?? '0') === 0) {
-      for (const c of SEEDED_CONTRIBUTIONS) {
-        await this.pool.query(
-          `INSERT INTO contributions (
-             user_id, email_normalized, title, organization, category,
-             amount_cents, contributed_on, summary, impact_badge
-           )
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-          [
-            userId,
-            emailNorm,
-            c.title,
-            c.organization,
-            c.category,
-            c.amountCents,
-            c.contributedOn,
-            c.summary,
-            c.impactBadge,
-          ],
-        );
-      }
-    }
-  }
-
-  async verifyOtpAndCreateSession(params: {
-    email: string;
-    codeHash: string;
-    sessionTokenHash: string;
-    sessionExpiresAt: Date;
-    now: Date;
-    fullName?: string;
-    phone?: string;
-  }): Promise<UserProfileDTO | null> {
-    await this.ready();
-    const norm = normalizeEmail(params.email);
-    const otpRes = await this.pool.query<{ id: string }>(
-      `UPDATE auth_otps
-          SET consumed_at = $3
-        WHERE id = (
-          SELECT id FROM auth_otps
-           WHERE email_normalized = $1
-             AND code_hash = $2
-             AND consumed_at IS NULL
-             AND expires_at > $3
-           ORDER BY created_at DESC
-           LIMIT 1
-        )
-        RETURNING id`,
-      [norm, params.codeHash, params.now.toISOString()],
+    const matchedRows = await this.pool.query<{
+      id: string;
+      reference: string;
+      booker_full_name: string;
+      booker_email: string;
+      subtotal_cents: number;
+      discount_cents: number;
+      total_cents: number;
+      promo_code_text: string | null;
+    }>(
+      `SELECT id, reference, booker_full_name, booker_email,
+              subtotal_cents, discount_cents, total_cents, promo_code_text
+         FROM bookings
+        WHERE status = 'confirmed'
+          AND booker_email_normalized = $1
+          AND length(regexp_replace(booker_phone, '[^0-9]', '', 'g')) >= 4
+          AND right(regexp_replace(booker_phone, '[^0-9]', '', 'g'), 4) = $2
+        ORDER BY confirmed_at DESC NULLS LAST, created_at DESC`,
+      [emailNorm, input.phoneLast4],
     );
 
-    if (otpRes.rows.length === 0) {
+    if (matchedRows.rows.length === 0) {
       return null;
     }
 
-    const defaultName =
-      params.fullName?.trim() || norm.split('@')[0]?.replace(/[._-]/g, ' ') || 'Temple Guest';
-    const defaultPhone = params.phone?.trim() || '+1 469-555-0100';
+    const bookingIds = matchedRows.rows.map((r) => r.id);
+    const recoveryAccessUrl = `/ticket-access/${input.rawToken}`;
+    let simulatedSmsBody: string | null = null;
 
-    const userRes = await this.pool.query<{
-      id: string;
-      email: string;
-      full_name: string;
-      phone: string;
-      created_at: Date;
-    }>(
-      `INSERT INTO users (email, email_normalized, full_name, phone)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (email_normalized) DO UPDATE SET
-         updated_at = now()
-       RETURNING id, email, full_name, phone, created_at`,
-      [params.email.trim(), norm, defaultName, defaultPhone],
-    );
-    const user = userRes.rows[0]!;
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
 
-    // Link any past guest bookings made with this email
-    await this.pool.query(
-      `UPDATE bookings SET user_id = $1 WHERE booker_email_normalized = $2 AND user_id IS NULL`,
-      [user.id, norm],
-    );
-    await this.ensureDefaultContributionsForUser(user.id, norm);
+      if (input.deliveryChannel === 'email') {
+        for (const bk of matchedRows.rows) {
+          const [passRows, lineRows, invRows] = await Promise.all([
+            client.query<{
+              id: string;
+              pass_code: string;
+              full_name: string;
+              age: number;
+              age_band: AgeBand;
+              selected_category: AttendeeCategoryChoice;
+              pass_kind: PassKind;
+              pass_label: string;
+              valid_dates: string[];
+              valid_dates_display: string;
+              extras_summary: string[];
+              guardian_name: string | null;
+              guardian_phone: string | null;
+            }>(
+              `SELECT id, pass_code, full_name, age, age_band, selected_category,
+                      pass_kind, pass_label, valid_dates, valid_dates_display,
+                      extras_summary, guardian_name, guardian_phone
+                 FROM attendees
+                WHERE booking_id = $1
+                ORDER BY position ASC`,
+              [bk.id],
+            ),
+            client.query<{
+              product_code: ProductCode;
+              label: string;
+              event_date: string | null;
+              quantity: number;
+              unit_price_cents: number;
+              line_total_cents: number;
+            }>(
+              `SELECT product_code, label, event_date, quantity, unit_price_cents, line_total_cents
+                 FROM booking_lines
+                WHERE booking_id = $1`,
+              [bk.id],
+            ),
+            client.query<{ invoice_number: string }>(
+              `SELECT invoice_number FROM invoices WHERE booking_id = $1`,
+              [bk.id],
+            ),
+          ]);
 
-    await this.pool.query(
-      `INSERT INTO user_sessions (user_id, token_hash, expires_at)
-       VALUES ($1, $2, $3)`,
-      [user.id, params.sessionTokenHash, params.sessionExpiresAt.toISOString()],
-    );
+          const invoiceNumber = invRows.rows[0]?.invoice_number ?? generateInvoiceNumber();
+          const rendered = renderConfirmationEmail({
+            bookingId: bk.id,
+            reference: bk.reference,
+            bookerName: bk.booker_full_name,
+            bookerEmail: bk.booker_email,
+            invoiceNumber,
+            subtotalCents: bk.subtotal_cents,
+            discountCents: bk.discount_cents,
+            totalCents: bk.total_cents,
+            promoCode: bk.promo_code_text,
+            passes: passRows.rows.map((p) => ({
+              attendeeId: p.id,
+              passCode: p.pass_code,
+              fullName: p.full_name,
+              age: p.age,
+              ageBand: p.age_band,
+              selectedCategory: p.selected_category,
+              passKind: p.pass_kind,
+              passLabel: p.pass_label,
+              validDates: p.valid_dates,
+              validDatesDisplay: p.valid_dates_display,
+              extrasSummary: p.extras_summary,
+              guardianName: p.guardian_name,
+              guardianPhone: p.guardian_phone,
+            })),
+            lines: lineRows.rows.map((l) => ({
+              productCode: l.product_code,
+              label: l.label,
+              attendeeClientId: null,
+              familyGroupId: null,
+              eventDate: l.event_date,
+              quantity: l.quantity,
+              unitPriceCents: l.unit_price_cents,
+              lineTotalCents: l.line_total_cents,
+            })),
+            recoveryAccessUrl,
+            passesDownloadUrl: `/api/tickets/access/${input.rawToken}/bookings/${bk.id}/passes.pdf`,
+            invoiceDownloadUrl: `/api/tickets/access/${input.rawToken}/bookings/${bk.id}/invoice.pdf`,
+            recoveryExpiresInMinutes: input.expiresInMinutes,
+          });
+
+          await client.query(
+            `INSERT INTO email_outbox (
+               booking_id, to_email, from_email, subject, html_body, text_body,
+               attachments, status, simulated_message_id, sent_at
+             )
+             VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,'sent',$8,$9)
+             ON CONFLICT (booking_id) DO UPDATE SET
+               subject = EXCLUDED.subject,
+               html_body = EXCLUDED.html_body,
+               text_body = EXCLUDED.text_body,
+               attachments = EXCLUDED.attachments,
+               status = 'sent',
+               simulated_message_id = EXCLUDED.simulated_message_id,
+               sent_at = EXCLUDED.sent_at`,
+            [
+              bk.id,
+              rendered.toEmail,
+              rendered.fromEmail,
+              rendered.subject,
+              rendered.htmlBody,
+              rendered.textBody,
+              JSON.stringify(rendered.attachments),
+              generateSimulatedMessageId(),
+              input.now.toISOString(),
+            ],
+          );
+        }
+      } else {
+        const refs = matchedRows.rows.map((r) => r.reference).join(', ');
+        simulatedSmsBody = `Sharad Utsav (${refs}): Download your Festival Pass & Invoice at ${recoveryAccessUrl} (expires in ${input.expiresInMinutes} min).`;
+      }
+
+      await client.query(
+        `INSERT INTO ticket_recovery_tokens (
+           token_hash, email_normalized, phone_last4, delivery_channel,
+           booking_ids, simulated_sms_body, expires_at, created_at
+         )
+         VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8)`,
+        [
+          input.tokenHash,
+          emailNorm,
+          input.phoneLast4,
+          input.deliveryChannel,
+          JSON.stringify(bookingIds),
+          simulatedSmsBody,
+          input.expiresAt.toISOString(),
+          input.now.toISOString(),
+        ],
+      );
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    const maskedDestination =
+      input.deliveryChannel === 'email'
+        ? maskEmailAddress(matchedRows.rows[0]!.booker_email)
+        : maskPhoneLast4(input.phoneLast4);
 
     return {
-      id: user.id,
-      email: user.email,
-      fullName: user.full_name,
-      phone: user.phone,
-      createdAt: user.created_at.toISOString(),
+      matchedOrdersCount: matchedRows.rows.length,
+      maskedDestination,
+      simulatedSmsBody,
     };
   }
 
-  async createDemoSession(params: {
-    sessionTokenHash: string;
-    sessionExpiresAt: Date;
-  }): Promise<UserProfileDTO> {
-    await this.ready();
-    const userRes = await this.pool.query<{
-      id: string;
-      email: string;
-      full_name: string;
-      phone: string;
-      created_at: Date;
-    }>(
-      `SELECT id, email, full_name, phone, created_at
-         FROM users
-        WHERE email_normalized = $1`,
-      [DEMO_PROFILE.emailNormalized],
-    );
-    const user = userRes.rows[0]!;
-
-    await this.pool.query(
-      `UPDATE bookings SET user_id = $1 WHERE booker_email_normalized = $2 AND user_id IS NULL`,
-      [user.id, DEMO_PROFILE.emailNormalized],
-    );
-
-    await this.pool.query(
-      `INSERT INTO user_sessions (user_id, token_hash, expires_at)
-       VALUES ($1, $2, $3)`,
-      [user.id, params.sessionTokenHash, params.sessionExpiresAt.toISOString()],
-    );
-
-    return {
-      id: user.id,
-      email: user.email,
-      fullName: user.full_name,
-      phone: user.phone,
-      createdAt: user.created_at.toISOString(),
-    };
-  }
-
-  async getUserBySessionToken(tokenHash: string, now: Date): Promise<UserProfileDTO | null> {
-    await this.ready();
-    const res = await this.pool.query<{
-      id: string;
-      email: string;
-      full_name: string;
-      phone: string;
-      created_at: Date;
-    }>(
-      `SELECT u.id, u.email, u.full_name, u.phone, u.created_at
-         FROM user_sessions s
-         JOIN users u ON u.id = s.user_id
-        WHERE s.token_hash = $1 AND s.expires_at > $2`,
-      [tokenHash, now.toISOString()],
-    );
-    const u = res.rows[0];
-    if (!u) return null;
-    return {
-      id: u.id,
-      email: u.email,
-      fullName: u.full_name,
-      phone: u.phone,
-      createdAt: u.created_at.toISOString(),
-    };
-  }
-
-  async deleteSession(tokenHash: string): Promise<void> {
-    await this.ready();
-    await this.pool.query(`DELETE FROM user_sessions WHERE token_hash = $1`, [tokenHash]);
-  }
-
-  async updateUserProfile(
-    userId: string,
-    updates: { fullName: string; phone: string },
-  ): Promise<UserProfileDTO> {
-    await this.ready();
-    const res = await this.pool.query<{
-      id: string;
-      email: string;
-      full_name: string;
-      phone: string;
-      created_at: Date;
-    }>(
-      `UPDATE users
-          SET full_name = $2, phone = $3, updated_at = now()
-        WHERE id = $1
-        RETURNING id, email, full_name, phone, created_at`,
-      [userId, updates.fullName.trim(), updates.phone.trim()],
-    );
-    const u = res.rows[0];
-    if (!u) throw new NotFoundError('User profile not found.');
-    return {
-      id: u.id,
-      email: u.email,
-      fullName: u.full_name,
-      phone: u.phone,
-      createdAt: u.created_at.toISOString(),
-    };
-  }
-
-  async listBookingsForEmail(
-    emailNormalized: string,
+  async getBookingsByRecoveryToken(
+    tokenHash: string,
     now: Date,
-  ): Promise<BookingDetailResponseDTO[]> {
+  ): Promise<TicketRecoveryLookupResult> {
     await this.ready();
-    await this.releaseExpiredHolds(now);
-
-    const idsRes = await this.pool.query<{ id: string }>(
-      `SELECT id FROM bookings
-        WHERE booker_email_normalized = $1
-          AND status IN ('confirmed', 'pending_payment')
-        ORDER BY created_at DESC`,
-      [emailNormalized],
+    const res = await this.pool.query<{
+      booking_ids: string[];
+      expires_at: Date;
+    }>(
+      `SELECT booking_ids, expires_at
+         FROM ticket_recovery_tokens
+        WHERE token_hash = $1`,
+      [tokenHash],
     );
+
+    const row = res.rows[0];
+    if (!row) {
+      return { status: 'invalid' };
+    }
+    if (row.expires_at <= now) {
+      return { status: 'expired' };
+    }
 
     const details = await Promise.all(
-      idsRes.rows.map((r) => this.getBookingDetail(r.id, now)),
+      row.booking_ids.map((id) => this.getBookingDetail(id, now)),
     );
-    return details.filter((d): d is BookingDetailResponseDTO => d !== null);
-  }
-
-  async listContributionsForEmail(emailNormalized: string): Promise<ContributionCardDTO[]> {
-    await this.ready();
-    const res = await this.pool.query<{
-      id: string;
-      title: string;
-      organization: string;
-      category: 'charity' | 'seva' | 'event';
-      amount_cents: number | null;
-      contributed_on: string;
-      summary: string;
-      impact_badge: string;
-    }>(
-      `SELECT id, title, organization, category, amount_cents,
-              contributed_on, summary, impact_badge
-         FROM contributions
-        WHERE email_normalized = $1
-        ORDER BY contributed_on DESC`,
-      [emailNormalized],
+    const confirmedBookings = details.filter(
+      (d): d is BookingDetailResponseDTO => d !== null && d.status === 'confirmed',
     );
 
-    return res.rows.map((r) => ({
-      id: r.id,
-      title: r.title,
-      organization: r.organization,
-      category: r.category,
-      amountCents: r.amount_cents,
-      contributedOn: r.contributed_on,
-      summary: r.summary,
-      impactBadge: r.impact_badge,
-    }));
+    if (confirmedBookings.length === 0) {
+      return { status: 'invalid' };
+    }
+
+    return {
+      status: 'ok',
+      expiresAt: row.expires_at.toISOString(),
+      bookings: confirmedBookings,
+    };
   }
 
   async resetInventoryToDefaults(): Promise<void> {

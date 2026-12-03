@@ -12,7 +12,6 @@ import {
 import { HeroBanner } from "../components/landing/HeroBanner";
 import { Footer } from "../components/layout/Footer";
 import { Header, type LandingSectionId } from "../components/layout/Header";
-import { useAuthStore } from "../stores/auth-store";
 import { useCatalogStore } from "../stores/catalog-store";
 import { Button } from "../ui/Button";
 import { SectionHeading } from "../ui/SectionHeading";
@@ -164,7 +163,6 @@ export function LandingPage(): React.ReactElement {
   const navigate = useNavigate();
   const location = useLocation();
   const loadCatalog = useCatalogStore((s) => s.loadCatalog);
-  const { user, openSignInModal } = useAuthStore();
   const [activeSection, setActiveSection] = useState<LandingSectionId>("home");
 
   useEffect(() => {
@@ -390,21 +388,8 @@ export function LandingPage(): React.ReactElement {
               </p>
             </div>
             <div className="flex flex-wrap gap-3">
-              <Button
-                variant="dark"
-                onClick={() => {
-                  if (user) {
-                    navigate("/me/contributions");
-                  } else {
-                    sessionStorage.setItem(
-                      "su_post_login_redirect",
-                      "/me/contributions",
-                    );
-                    openSignInModal();
-                  }
-                }}
-              >
-                My contributions
+              <Button variant="dark" onClick={() => navigate("/find-ticket")}>
+                Find my ticket
               </Button>
               <Button onClick={() => navigate("/book")}>Book tickets</Button>
             </div>

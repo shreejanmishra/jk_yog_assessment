@@ -38,8 +38,8 @@ export class PaymentDeclinedError extends AppError {
 }
 
 export class NotFoundError extends AppError {
-  constructor(message = 'The requested resource was not found.') {
-    super({ statusCode: 404, code: 'NOT_FOUND', message });
+  constructor(message = 'The requested resource was not found.', code = 'NOT_FOUND') {
+    super({ statusCode: 404, code, message });
   }
 }
 

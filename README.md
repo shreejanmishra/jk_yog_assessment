@@ -46,7 +46,7 @@ npm run race
 | --- | --- | --- |
 | `DATABASE_URL` | Yes | Pooled Neon PostgreSQL connection string used by the Express 5 API at runtime |
 | `DATABASE_URL_UNPOOLED` | Recommended | Direct Neon PostgreSQL connection string used by `drizzle-kit` / schema migrations |
-| `SESSION_SECRET` | Yes | 32-byte secret used to HMAC-hash optional profile session tokens and OTP codes |
+| `SESSION_SECRET` | Yes | 32-byte secret used to HMAC-hash temporary ticket recovery tokens |
 | `CRON_SECRET` | Yes | Bearer secret protecting `/api/cron/maintenance` scheduled hold cleanup |
 | `BOOKING_CLOCK_OVERRIDE` | Optional | Optional ISO date/timestamp override (e.g. `2026-12-01T12:00:00Z`) if testing after Dec 14, 2026 |
 
@@ -59,7 +59,7 @@ npm run race
 - **`src/server/` (Express 5 + Neon Postgres)**: Authoritative rule & price verification, atomic stock reservation (`UPDATE inventory SET remaining = remaining - $qty WHERE ... AND remaining >= $qty`), 10-minute expiring holds, `Idempotency-Key` protection, vector **Festival Pass** & **Invoice** PDF generation (`pdfkit`), and transactional simulated email outbox (`email_outbox`).
 - **`src/web/` (React 19 + Vite + Zustand)**:
   - Single-page scroll-spy landing experience (`Home`, `About Us`, `Our Mission`, `Contribute to the Cause`) with a fixed-height expandable Hero Banner whose **Book Now** CTA is pinned outside the truncated viewport.
-  - **Individual** and **Group** booking flows with dynamic minor guardian fields, category-vs-age mismatch guidance, coupon testing, same-window simulated payment gateway (`/pay/:bookingId`), and Header **Profile dropdown** (`My Details`, `My Contributions`, `My Bookings` with **Invoice** & **Pass** PDF modals, `Sign Out`).
+  - **Individual** and **Group** guest booking flows (zero login required) with dynamic minor guardian fields, category-vs-age mismatch guidance, coupon validation, same-window simulated payment gateway (`/pay/:bookingId`), post-payment downloadable **Festival Pass (PDF)** & **Invoice (PDF)** file cards, and a public **Find My Ticket** two-factor lookup page (`/find-ticket`).
 
 ---
 
@@ -87,8 +87,9 @@ All monetary values are integer cents (`USD`). Errors use a uniform envelope:
 | `GET /api/bookings/:id/passes.pdf` | Optional `?attendeeId=<uuid>` | `200 application/pdf` (perforated festival pass PDF) | `404`, `409 NOT_CONFIRMED` |
 | `GET /api/bookings/:id/invoice.pdf` | — | `200 application/pdf` (itemized receipt/invoice PDF) | `404`, `409 NOT_CONFIRMED` |
 | `GET /api/bookings/:id/email` | — | `200 { toEmail, fromEmail, subject, sentAt, htmlBody, attachments[] }` | `404` |
-| `GET /api/auth/session` · `POST /api/auth/demo` · `POST /api/auth/request-otp` · `POST /api/auth/verify-otp` · `POST /api/auth/logout` | Optional profile sign-in | `200 { authenticated, user }` / `204` | `400`, `422` |
-| `GET / PATCH /api/me` · `GET /api/me/bookings` · `GET /api/me/contributions` | `su_session` cookie | `200` profile / bookings / seeded contribution cards | `401` |
+| `POST /api/tickets/lookup` | `{ email, phoneLast4, deliveryChannel: 'email' \| 'sms' }` | `200 { dispatched: true, deliveryChannel, maskedDestination, matchedOrdersCount, expiresInMinutes }` (never leaks tickets or tokens) | `400`, `404 BOOKING_NOT_FOUND`, `422`, `429` |
+| `GET /api/tickets/access/:token` | — | `200 { expiresAt, bookings[] }` (15-minute temporary download session) | `404 INVALID_RECOVERY_TOKEN`, `410 RECOVERY_TOKEN_EXPIRED` |
+| `GET /api/tickets/access/:token/bookings/:bookingId/passes.pdf` · `.../invoice.pdf` | Optional `?attendeeId=<uuid>` on `passes.pdf` | `200 application/pdf` | `404`, `410 RECOVERY_TOKEN_EXPIRED` |
 | `GET /api/cron/maintenance` | `Authorization: Bearer <CRON_SECRET>` | `200 { holdsReleased, timestamp }` | `401` |
 
 ---
@@ -103,7 +104,7 @@ All monetary values are integer cents (`USD`). Errors use a uniform envelope:
 6. **Unique Passholder & Minor Guardian Safeguards**: Adults and `12–17` minors are deduplicated by normalized phone number, while Children (`5–11`) and Under-5s (`0–4`) are deduplicated by `(guardian phone + child full name)` so a parent can book multiple siblings under one guardian number without allowing duplicate passes for the same child. Minors (`< 18`) also cannot list their own name/phone (or another minor in the booking) as their guardian (`GUARDIAN_SELF_MATCH`).
 7. **Family Pass (`$40`) vs Separate Passes**: Rather than silently mutating a family's selection, the UI offers a 1-click `$40` Family Pass bundle when 2 adults + 2 children share a day (saving `$6`), and surfaces a non-blocking `CHEAPER_OPTION_AVAILABLE` warning when separate passes (`2A + 1C = $38`) or a Child All-Day Pass (`$30` vs `4 × $8 = $32`) cost less.
 8. **Shared 5-Day Stock Pools + Expiring 10-Minute Holds**: Day passes draw from the shared 5-day unit pool (`380` adult day-pass person-days). Checkout places an atomic 10-minute hold; abandoned holds are lazily released before every stock transaction (plus a daily cron backstop) so abandoned tabs cannot permanently lock the last 2 Garba Workshop seats.
-9. **No Mandatory Login Wall**: Browsing and booking work immediately as a guest (satisfying the brief's zero-login-prompt rule), while optional demo/email-OTP sign-in unlocks the Profile dropdown and links bookings made with that email.
+9. **Account-Free Checkout + Two-Factor "Find My Ticket" Recovery (`/find-ticket`)**: There is no user login anywhere in the app. Right after payment completes, we email the Festival Pass and Invoice and display downloadable PDF file cards on screen. If a guest closes the browser and accidentally deletes their confirmation email, they can visit **Find My Ticket** (`/find-ticket`) and verify **Email Address + Last 4 digits of the Phone Number** used at checkout. For security, tickets and QR codes are never shown directly on `/find-ticket` (nor returned in the lookup JSON); instead, a fresh confirmation email or simulated SMS is dispatched with a **15-minute expiring recovery link** (`/ticket-access/:token`).
 10. **Brand Colour Contrast**: Primary `#C99B24` gold buttons use `#2C2C2C` dark text (`5.4:1` AA) instead of white (`2.6:1`), and `#EF1F1F` renders validation exclamation icons/borders paired with `#FF7A7A` (`5.5:1`) error text on dark surfaces.
 
 ---
@@ -117,6 +118,5 @@ All monetary values are integer cents (`USD`). Errors use a uniform envelope:
 
 ## Explicitly Simulated / Out of Scope
 
-- **Payment & Email Delivery**: Both the payment gateway (`/pay/:bookingId` supporting Credit Card & Stripe flows, including decline/cancel simulation) and confirmation email delivery (`email_outbox` + in-app **View Sent Email** modal + real downloadable Festival Pass & Invoice PDFs) are simulated so evaluators need zero external sandbox credentials or custom DNS records.
-- **`My Contributions` Cards**: Populated with realistic seeded temple seva/charity records since the `Contribute to the Cause` landing section is informational.
+- **Payment, Email & SMS Recovery Delivery**: Payment (`/pay/:bookingId` supporting Credit Card & Stripe flows, including decline/cancel simulation), confirmation email delivery (`email_outbox` + in-app **View Sent Email** modal + real downloadable Festival Pass & Invoice PDFs), and **Find My Ticket** email/SMS link delivery (`ticket_recovery_tokens`) are simulated so evaluators need zero external sandbox credentials or custom DNS/SMS gateways.
 - **Self-service post-payment refunds, date swaps, and organizer admin CRUD**: Omitted to keep the codebase focused on rule accuracy, concurrency safety, and clear UX.

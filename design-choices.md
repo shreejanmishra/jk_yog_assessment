@@ -4,7 +4,8 @@
 
 - Since the dates on which the festival was supposed to happen was in November, I have moved the event to December with the same dates.
 - I am using a simulated payment gateway, not actual stripe. Please don't be alarmed to see a simulate decline button in the make payment modal.
-- The page felt empty with just the event details so I have added mock sections like 'About us', 'Our Mission', ' Contribute to the Cause', a junk footer and mock 'Profile' drowdown.
+- The page felt empty with just the event details so I have added sections like 'About us', 'Our Mission', 'Contribute to the Cause', a footer, and a public 'Find my ticket' lookup page (no user login required).
+- If a guest closes the checkout window and accidentally deletes their confirmation email, they can visit 'Find my ticket' (`/find-ticket`) and verify their Email Address + Last 4 digits of the Phone Number used during checkout. For security, tickets are never displayed directly on screen after lookup—instead, a fresh confirmation email or temporary 15-minute SMS download link (`/ticket-access/:token`) is dispatched.
 - I do not have my own DNS, so I have a simulated email output containing the pass and invoice as attachment.
 - I am not adding a refund workflow, date change for existing booking or an admin panel.
 - Expect slight latency with backend if the evaluator is situated in North America, since the DB server region is Singapore. 

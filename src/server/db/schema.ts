@@ -49,71 +49,7 @@ export const passKindEnum = pgEnum('pass_kind', [
 ]);
 export const paymentMethodEnum = pgEnum('payment_method', ['card', 'stripe']);
 export const paymentStatusEnum = pgEnum('payment_status', ['succeeded', 'declined', 'cancelled']);
-export const contributionCategoryEnum = pgEnum('contribution_category', [
-  'charity',
-  'seva',
-  'event',
-]);
 export const emailStatusEnum = pgEnum('email_status', ['pending', 'sent', 'failed']);
-
-export const users = pgTable(
-  'users',
-  {
-    id: uuid('id').defaultRandom().primaryKey(),
-    email: text('email').notNull(),
-    emailNormalized: text('email_normalized').notNull(),
-    fullName: text('full_name').notNull(),
-    phone: text('phone').notNull(),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
-  },
-  (t) => [uniqueIndex('users_email_normalized_idx').on(t.emailNormalized)],
-);
-
-export const authOtps = pgTable(
-  'auth_otps',
-  {
-    id: uuid('id').defaultRandom().primaryKey(),
-    emailNormalized: text('email_normalized').notNull(),
-    codeHash: text('code_hash').notNull(),
-    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
-    consumedAt: timestamp('consumed_at', { withTimezone: true }),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-  },
-  (t) => [index('auth_otps_email_idx').on(t.emailNormalized)],
-);
-
-export const userSessions = pgTable(
-  'user_sessions',
-  {
-    id: uuid('id').defaultRandom().primaryKey(),
-    userId: uuid('user_id')
-      .notNull()
-      .references(() => users.id, { onDelete: 'cascade' }),
-    tokenHash: text('token_hash').notNull(),
-    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-  },
-  (t) => [uniqueIndex('user_sessions_token_hash_idx').on(t.tokenHash)],
-);
-
-export const contributions = pgTable(
-  'contributions',
-  {
-    id: uuid('id').defaultRandom().primaryKey(),
-    userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }),
-    emailNormalized: text('email_normalized').notNull(),
-    title: text('title').notNull(),
-    organization: text('organization').notNull(),
-    category: contributionCategoryEnum('category').notNull(),
-    amountCents: integer('amount_cents'),
-    contributedOn: text('contributed_on').notNull(),
-    summary: text('summary').notNull(),
-    impactBadge: text('impact_badge').notNull(),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-  },
-  (t) => [index('contributions_email_idx').on(t.emailNormalized)],
-);
 
 export const events = pgTable(
   'events',
@@ -217,7 +153,6 @@ export const bookings = pgTable(
     eventId: uuid('event_id')
       .notNull()
       .references(() => events.id),
-    userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }),
     mode: bookingModeEnum('mode').notNull(),
     status: bookingStatusEnum('status').notNull().default('pending_payment'),
     bookerFullName: text('booker_full_name').notNull(),
@@ -375,4 +310,23 @@ export const emailOutbox = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (t) => [uniqueIndex('email_outbox_booking_idx').on(t.bookingId)],
+);
+
+export const ticketRecoveryTokens = pgTable(
+  'ticket_recovery_tokens',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    tokenHash: text('token_hash').notNull(),
+    emailNormalized: text('email_normalized').notNull(),
+    phoneLast4: text('phone_last4').notNull(),
+    deliveryChannel: text('delivery_channel').notNull(),
+    bookingIds: jsonb('booking_ids').$type<string[]>().notNull(),
+    simulatedSmsBody: text('simulated_sms_body'),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    uniqueIndex('ticket_recovery_tokens_hash_idx').on(t.tokenHash),
+    index('ticket_recovery_tokens_expires_idx').on(t.expiresAt),
+  ],
 );

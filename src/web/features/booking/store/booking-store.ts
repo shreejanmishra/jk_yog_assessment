@@ -47,7 +47,6 @@ export interface BookingStoreState {
   // Draft mutations
   setMode: (mode: BookingMode) => void;
   patchBooker: (patch: Partial<BookerDraft>) => void;
-  prefillBookerFromProfile: (profile: { fullName: string; email: string; phone: string }) => void;
   addAttendee: (attendee: AttendeeDraft) => void;
   updateAttendee: (clientId: string, updater: (prev: AttendeeDraft) => AttendeeDraft) => void;
   setAttendeeCategory: (clientId: string, category: AttendeeCategoryChoice) => void;
@@ -102,19 +101,6 @@ export const useBookingStore = create<BookingStoreState>()(
               draftVersion: s.draftVersion + 1,
               activeHold: null,
             })),
-
-          prefillBookerFromProfile: (profile) =>
-            set((s) => {
-              if (s.draft.booker.email.trim() !== '') return s;
-              return {
-                draft: updateBookerFields(s.draft, {
-                  fullName: profile.fullName,
-                  email: profile.email,
-                  phone: profile.phone,
-                }),
-                draftVersion: s.draftVersion + 1,
-              };
-            }),
 
           addAttendee: (attendee) =>
             set((s) => ({

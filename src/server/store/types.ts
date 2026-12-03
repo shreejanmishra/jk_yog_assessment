@@ -1,9 +1,8 @@
 import type {
   BookingDetailResponseDTO,
-  ContributionCardDTO,
   CreateBookingResponseDTO,
+  DeliveryChannel,
   SimulatedEmailResponseDTO,
-  UserProfileDTO,
 } from '@contract/index';
 import type {
   BookingMode,
@@ -19,7 +18,6 @@ import type {
 export interface CreateHoldInput {
   readonly idempotencyKey: string;
   readonly requestHash: string;
-  readonly userId: string | null;
   readonly mode: BookingMode;
   readonly booker: BookerIntent;
   readonly paymentMethod: PaymentMethodChoice;
@@ -34,6 +32,32 @@ export interface ConfirmPaymentInput {
   readonly cardLast4?: string;
   readonly now: Date;
 }
+
+export interface RequestTicketRecoveryInput {
+  readonly email: string;
+  readonly phoneLast4: string;
+  readonly deliveryChannel: DeliveryChannel;
+  readonly rawToken: string;
+  readonly tokenHash: string;
+  readonly expiresInMinutes: number;
+  readonly expiresAt: Date;
+  readonly now: Date;
+}
+
+export interface RequestTicketRecoveryResult {
+  readonly matchedOrdersCount: number;
+  readonly maskedDestination: string;
+  readonly simulatedSmsBody: string | null;
+}
+
+export type TicketRecoveryLookupResult =
+  | { readonly status: 'invalid' }
+  | { readonly status: 'expired' }
+  | {
+      readonly status: 'ok';
+      readonly expiresAt: string;
+      readonly bookings: BookingDetailResponseDTO[];
+    };
 
 export interface BookingDataStore {
   getCatalogAndPromos(): Promise<{
@@ -60,42 +84,14 @@ export interface BookingDataStore {
 
   getSimulatedEmail(bookingId: string): Promise<SimulatedEmailResponseDTO | null>;
 
-  // Optional profile & simulated OTP auth
-  createOrRefreshOtp(params: {
-    email: string;
-    codeHash: string;
-    expiresAt: Date;
-    fullName?: string;
-    phone?: string;
-  }): Promise<void>;
+  requestTicketRecovery(
+    input: RequestTicketRecoveryInput,
+  ): Promise<RequestTicketRecoveryResult | null>;
 
-  verifyOtpAndCreateSession(params: {
-    email: string;
-    codeHash: string;
-    sessionTokenHash: string;
-    sessionExpiresAt: Date;
-    now: Date;
-    fullName?: string;
-    phone?: string;
-  }): Promise<UserProfileDTO | null>;
-
-  createDemoSession(params: {
-    sessionTokenHash: string;
-    sessionExpiresAt: Date;
-  }): Promise<UserProfileDTO>;
-
-  getUserBySessionToken(tokenHash: string, now: Date): Promise<UserProfileDTO | null>;
-
-  deleteSession(tokenHash: string): Promise<void>;
-
-  updateUserProfile(
-    userId: string,
-    updates: { fullName: string; phone: string },
-  ): Promise<UserProfileDTO>;
-
-  listBookingsForEmail(emailNormalized: string, now: Date): Promise<BookingDetailResponseDTO[]>;
-
-  listContributionsForEmail(emailNormalized: string): Promise<ContributionCardDTO[]>;
+  getBookingsByRecoveryToken(
+    tokenHash: string,
+    now: Date,
+  ): Promise<TicketRecoveryLookupResult>;
 
   resetInventoryToDefaults(): Promise<void>;
 }

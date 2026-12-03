@@ -25,7 +25,6 @@ export class ApiClientError extends Error {
 
 export const httpClient = axios.create({
   baseURL: '/api',
-  withCredentials: true,
   timeout: 15_000,
   headers: {
     'Content-Type': 'application/json',

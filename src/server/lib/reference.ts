@@ -28,12 +28,32 @@ export function generateSimulatedMessageId(): string {
   return `sim_msg_${crypto.randomBytes(8).toString('hex')}`;
 }
 
-export function generateSessionToken(): string {
+export function generateRecoveryToken(): string {
   return crypto.randomBytes(32).toString('base64url');
 }
 
-export function generateSixDigitOtp(): string {
-  return String(crypto.randomInt(100000, 1000000));
+export function extractPhoneLast4(phone: string): string {
+  const digits = phone.replace(/\D/g, '');
+  return digits.length >= 4 ? digits.slice(-4) : '';
+}
+
+export function maskEmailAddress(email: string): string {
+  const trimmed = email.trim();
+  const atIndex = trimmed.indexOf('@');
+  if (atIndex <= 0) {
+    return '***';
+  }
+  const local = trimmed.slice(0, atIndex);
+  const domain = trimmed.slice(atIndex + 1);
+  if (local.length <= 2) {
+    return `${local[0] ?? '*'}***@${domain}`;
+  }
+  const stars = '*'.repeat(Math.min(4, Math.max(2, local.length - 2)));
+  return `${local[0]}${stars}${local[local.length - 1]}@${domain}`;
+}
+
+export function maskPhoneLast4(phoneLast4: string): string {
+  return `***-***-${phoneLast4}`;
 }
 
 export function sha256Hex(value: string): string {
