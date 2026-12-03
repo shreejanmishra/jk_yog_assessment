@@ -10,6 +10,7 @@ export interface BoardingPassTicketProps {
   reference: string;
   pass: IssuedPassDTO;
   showSingleDownloadButton?: boolean;
+  singlePassDownloadUrl?: string;
 }
 
 export function BoardingPassTicket({
@@ -17,6 +18,7 @@ export function BoardingPassTicket({
   reference,
   pass,
   showSingleDownloadButton = true,
+  singlePassDownloadUrl,
 }: BoardingPassTicketProps): React.ReactElement {
   const hasGuardian = Boolean(pass.guardianName && pass.guardianPhone);
 
@@ -141,7 +143,7 @@ export function BoardingPassTicket({
       {showSingleDownloadButton && (
         <div className="flex justify-end">
           <a
-            href={getPassesPdfUrl(bookingId, pass.attendeeId)}
+            href={singlePassDownloadUrl ?? getPassesPdfUrl(bookingId, pass.attendeeId)}
             download
             className="inline-block"
           >

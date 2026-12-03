@@ -4,9 +4,11 @@ import type {
   ApiErrorEnvelopeDTO,
   CreateBookingResponseDTO,
   EventCatalogResponseDTO,
+  FindTicketLookupResponseDTO,
   QuoteResponseDTO,
   SimulatedEmailResponseDTO,
   SimulatePaymentResponseDTO,
+  TicketAccessResponseDTO,
 } from '@contract/index';
 import { createApp } from '@server/app';
 import type { Clock } from '@server/lib/clock';
@@ -565,5 +567,165 @@ describe('Express 5 API — server authority, concurrency, PDFs, and simulated e
       },
     });
     expect(regularPriceBooking.status).toBe(201);
+  });
+
+  it('recovers lost tickets via two-factor Find My Ticket lookup without leaking ticket data, and enforces 15-minute token expiry', async () => {
+    const store = new InMemoryTransactionalStore();
+    const { clock, advanceMinutes } = createMutableClock('2026-11-26T15:00:00Z');
+    const app = createApp({ store, clock });
+
+    // Legacy user login & profile routes are completely removed
+    const removedAuth = await invokeApp<ApiErrorEnvelopeDTO>(app, {
+      method: 'GET',
+      path: '/api/auth/session',
+    });
+    expect(removedAuth.status).toBe(404);
+
+    // Guest books and pays for a ticket without logging in
+    const createRes = await invokeApp<CreateBookingResponseDTO>(app, {
+      method: 'POST',
+      path: '/api/bookings',
+      headers: { 'Idempotency-Key': `find-ticket-${crypto.randomUUID()}` },
+      body: {
+        mode: 'individual',
+        booker: {
+          fullName: 'Ananya Patel',
+          email: 'Ananya.Patel@example.com',
+          phone: '+1 (469) 795-9130',
+          age: 29,
+          isAttending: true,
+        },
+        attendees: [
+          {
+            clientId: 'a1',
+            isBooker: true,
+            selectedCategory: 'adult',
+            fullName: 'Ananya Patel',
+            phone: '+1 (469) 795-9130',
+            age: 29,
+            passKind: 'day_pass',
+            days: ['2026-12-10'],
+            extras: { dandiyaPairs: 1, dinnerDates: ['2026-12-10'], workshopDates: [] },
+          },
+        ],
+        familyGroups: [],
+        paymentMethod: 'card',
+        expectedTotalCents: 3200,
+      },
+    });
+    expect(createRes.status).toBe(201);
+    const { bookingId, reference } = createRes.body;
+
+    const payRes = await invokeApp<SimulatePaymentResponseDTO>(app, {
+      method: 'POST',
+      path: `/api/bookings/${bookingId}/simulate-pay`,
+      body: { outcome: 'success', method: 'card', cardLast4: '4242' },
+    });
+    expect(payRes.status).toBe(200);
+
+    const initialEmail = await invokeApp<SimulatedEmailResponseDTO>(app, {
+      method: 'GET',
+      path: `/api/bookings/${bookingId}/email`,
+    });
+    expect(initialEmail.status).toBe(200);
+    const initialMsgId = initialEmail.body.simulatedMessageId;
+
+    // 1) Wrong last 4 phone digits -> 404 BOOKING_NOT_FOUND
+    const wrongDigits = await invokeApp<ApiErrorEnvelopeDTO>(app, {
+      method: 'POST',
+      path: '/api/tickets/lookup',
+      body: {
+        email: 'ananya.patel@example.com',
+        phoneLast4: '0000',
+        deliveryChannel: 'email',
+      },
+    });
+    expect(wrongDigits.status).toBe(404);
+    expect(wrongDigits.body.error.code).toBe('BOOKING_NOT_FOUND');
+
+    // 2) Valid Email + Last 4 Phone Digits via SMS -> 200 with masked phone and ZERO ticket leakage
+    const smsLookup = await invokeApp<FindTicketLookupResponseDTO>(app, {
+      method: 'POST',
+      path: '/api/tickets/lookup',
+      body: {
+        email: 'ananya.patel@example.com',
+        phoneLast4: '9130',
+        deliveryChannel: 'sms',
+      },
+    });
+    expect(smsLookup.status).toBe(200);
+    expect(smsLookup.body.dispatched).toBe(true);
+    expect(smsLookup.body.deliveryChannel).toBe('sms');
+    expect(smsLookup.body.maskedDestination).toBe('***-***-9130');
+    const serializedSmsLookup = JSON.stringify(smsLookup.body);
+    expect(serializedSmsLookup).not.toContain(bookingId);
+    expect(serializedSmsLookup).not.toContain(reference);
+    expect(serializedSmsLookup).not.toContain('PASS-');
+    expect(serializedSmsLookup).not.toContain('/ticket-access/');
+
+    // 3) Valid Email + Last 4 Phone Digits via Email -> triggers fresh confirmation email with temporary token link
+    advanceMinutes(2);
+    const emailLookup = await invokeApp<FindTicketLookupResponseDTO>(app, {
+      method: 'POST',
+      path: '/api/tickets/lookup',
+      body: {
+        email: 'ananya.patel@example.com',
+        phoneLast4: '9130',
+        deliveryChannel: 'email',
+      },
+    });
+    expect(emailLookup.status).toBe(200);
+    expect(emailLookup.body.dispatched).toBe(true);
+    expect(emailLookup.body.deliveryChannel).toBe('email');
+    expect(emailLookup.body.maskedDestination).toBe('A****l@example.com');
+    const serializedEmailLookup = JSON.stringify(emailLookup.body);
+    expect(serializedEmailLookup).not.toContain(bookingId);
+    expect(serializedEmailLookup).not.toContain(reference);
+    expect(serializedEmailLookup).not.toContain('PASS-');
+    expect(serializedEmailLookup).not.toContain('/ticket-access/');
+
+    // 4) Resent email contains the 15-minute /ticket-access/:token link & token-protected PDF attachments
+    const resentEmail = await invokeApp<SimulatedEmailResponseDTO>(app, {
+      method: 'GET',
+      path: `/api/bookings/${bookingId}/email`,
+    });
+    expect(resentEmail.status).toBe(200);
+    expect(resentEmail.body.simulatedMessageId).not.toBe(initialMsgId);
+
+    const tokenMatch = /\/ticket-access\/([A-Za-z0-9_-]+)/.exec(resentEmail.body.htmlBody);
+    expect(tokenMatch).not.toBeNull();
+    const rawToken = tokenMatch![1]!;
+
+    // 5) Opening /api/tickets/access/:token retrieves passes & streams both PDFs before 15-minute expiry
+    const accessRes = await invokeApp<TicketAccessResponseDTO>(app, {
+      method: 'GET',
+      path: `/api/tickets/access/${rawToken}`,
+    });
+    expect(accessRes.status).toBe(200);
+    expect(accessRes.body.bookings).toHaveLength(1);
+    expect(accessRes.body.bookings[0]?.reference).toBe(reference);
+
+    const recoveredPassPdf = await invokeApp(app, {
+      method: 'GET',
+      path: `/api/tickets/access/${rawToken}/bookings/${bookingId}/passes.pdf`,
+    });
+    expect(recoveredPassPdf.status).toBe(200);
+    expect(recoveredPassPdf.rawBody.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+
+    const recoveredInvoicePdf = await invokeApp(app, {
+      method: 'GET',
+      path: `/api/tickets/access/${rawToken}/bookings/${bookingId}/invoice.pdf`,
+    });
+    expect(recoveredInvoicePdf.status).toBe(200);
+    expect(recoveredInvoicePdf.rawBody.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+
+    // 6) After 16 minutes (> 15 min TTL), temporary link expires with 410 RECOVERY_TOKEN_EXPIRED
+    advanceMinutes(16);
+    const expiredAccess = await invokeApp<ApiErrorEnvelopeDTO>(app, {
+      method: 'GET',
+      path: `/api/tickets/access/${rawToken}`,
+    });
+    expect(expiredAccess.status).toBe(410);
+    expect(expiredAccess.body.error.code).toBe('RECOVERY_TOKEN_EXPIRED');
   });
 });

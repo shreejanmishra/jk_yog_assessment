@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { ChevronLeft, ChevronRight, Download, Mail } from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
+import { ChevronLeft, ChevronRight, Download, FileDown, FileText, Mail } from 'lucide-react';
 import { cents, EVENT_METADATA, formatUSD } from '@domain/index';
 import {
   createBooking,
@@ -173,27 +173,78 @@ export function BookNowModal(): React.ReactElement {
               />
             )}
 
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4">
-              <div className="flex flex-wrap gap-2.5">
-                <a href={getPassesPdfUrl(confirmed.bookingId)} download>
-                  <Button>
-                    <Download className="h-4 w-4" aria-hidden="true" />
-                    Download {confirmed.passes.length > 1 ? 'all passes (PDF)' : 'pass (PDF)'}
-                  </Button>
+            <div className="space-y-3 border-t border-white/10 pt-4">
+              <p className="text-xs font-semibold uppercase tracking-wider text-bright-gold">
+                Downloadable files
+              </p>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <a
+                  href={getPassesPdfUrl(confirmed.bookingId)}
+                  download
+                  className="group flex items-center justify-between gap-3 rounded-card border border-gold bg-cream px-4 py-3.5 text-heading transition-colors hover:border-bright-gold"
+                >
+                  <div className="flex min-w-0 items-center gap-3">
+                    <span className="squircle flex h-10 w-10 shrink-0 items-center justify-center rounded-control bg-gold text-heading">
+                      <FileDown className="h-5 w-5" aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-bold text-heading">
+                        {confirmed.passes.length > 1 ? 'Festival Passes (PDF)' : 'Festival Pass (PDF)'}
+                      </p>
+                      <p className="truncate text-xs text-primary-text">
+                        Sharad-Utsav-Passes-{confirmed.reference}.pdf
+                      </p>
+                    </div>
+                  </div>
+                  <Download
+                    className="h-4 w-4 shrink-0 text-heading transition-transform group-hover:translate-y-0.5"
+                    aria-hidden="true"
+                  />
                 </a>
+
                 {confirmed.invoice && (
-                  <a href={getInvoicePdfUrl(confirmed.bookingId)} download>
-                    <Button variant="secondary">
-                      <Download className="h-4 w-4" aria-hidden="true" />
-                      Download invoice (PDF)
-                    </Button>
+                  <a
+                    href={getInvoicePdfUrl(confirmed.bookingId)}
+                    download
+                    className="group flex items-center justify-between gap-3 rounded-card border border-gold bg-cream px-4 py-3.5 text-heading transition-colors hover:border-bright-gold"
+                  >
+                    <div className="flex min-w-0 items-center gap-3">
+                      <span className="squircle flex h-10 w-10 shrink-0 items-center justify-center rounded-control bg-heading text-cream">
+                        <FileText className="h-5 w-5" aria-hidden="true" />
+                      </span>
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-bold text-heading">Invoice (PDF)</p>
+                        <p className="truncate text-xs text-primary-text">
+                          Invoice-{confirmed.invoice.invoiceNumber}.pdf
+                        </p>
+                      </div>
+                    </div>
+                    <Download
+                      className="h-4 w-4 shrink-0 text-heading transition-transform group-hover:translate-y-0.5"
+                      aria-hidden="true"
+                    />
                   </a>
                 )}
               </div>
 
-              <Button variant="ghost" onClick={resetDraftAfterCompletion}>
-                Book another pass
-              </Button>
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                <p className="text-xs text-white/60">
+                  Closed this page or deleted your email? Re-send links anytime on{' '}
+                  <Link
+                    to="/find-ticket"
+                    onClick={closeBookModal}
+                    className="font-medium text-bright-gold underline-offset-4 hover:underline"
+                  >
+                    Find my ticket
+                  </Link>
+                  .
+                </p>
+
+                <Button variant="ghost" size="sm" onClick={resetDraftAfterCompletion}>
+                  Book another pass
+                </Button>
+              </div>
             </div>
           </div>
         ) : (

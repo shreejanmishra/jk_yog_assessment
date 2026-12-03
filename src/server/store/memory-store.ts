@@ -2,12 +2,11 @@ import crypto from 'node:crypto';
 import QRCode from 'qrcode';
 import type {
   BookingDetailResponseDTO,
-  ContributionCardDTO,
   CreateBookingResponseDTO,
+  DeliveryChannel,
   IssuedPassDTO,
   QuoteLineDTO,
   SimulatedEmailResponseDTO,
-  UserProfileDTO,
 } from '@contract/index';
 import {
   collectPromoParticipants,
@@ -25,7 +24,6 @@ import {
   type PromoDefinition,
   type PromoParticipant,
 } from '@domain/index';
-import { DEMO_PROFILE, SEEDED_CONTRIBUTIONS } from '../db/bootstrap';
 import { renderConfirmationEmail } from '../email/confirmation-template';
 import {
   ConflictError,
@@ -35,19 +33,28 @@ import {
   RuleViolationError,
 } from '../http/app-errors';
 import {
+  extractPhoneLast4,
   generateBookingReference,
   generateInvoiceNumber,
   generatePassCode,
   generateSimulatedMessageId,
+  maskEmailAddress,
+  maskPhoneLast4,
 } from '../lib/reference';
-import type { BookingDataStore, ConfirmPaymentInput, CreateHoldInput } from './types';
+import type {
+  BookingDataStore,
+  ConfirmPaymentInput,
+  CreateHoldInput,
+  RequestTicketRecoveryInput,
+  RequestTicketRecoveryResult,
+  TicketRecoveryLookupResult,
+} from './types';
 
 const SELLER_EIN = '47-1928374 (501(c)(3) Tax-Exempt)';
 
 interface MemoryBookingRecord {
   bookingId: string;
   reference: string;
-  userId: string | null;
   mode: BookingMode;
   status: 'pending_payment' | 'confirmed' | 'expired' | 'cancelled';
   booker: {
@@ -80,16 +87,23 @@ interface MemoryBookingRecord {
   simulatedEmail: SimulatedEmailResponseDTO | null;
 }
 
+interface MemoryRecoveryTokenRecord {
+  tokenHash: string;
+  emailNormalized: string;
+  phoneLast4: string;
+  deliveryChannel: DeliveryChannel;
+  bookingIds: string[];
+  simulatedSmsBody: string | null;
+  expiresAt: Date;
+  createdAt: Date;
+}
+
 export class InMemoryTransactionalStore implements BookingDataStore {
   private products = new Map<ProductCode, CatalogProduct>();
   private promos = new Map<string, PromoDefinition>();
   private bookings = new Map<string, MemoryBookingRecord>();
   private bookingIdByIdempotency = new Map<string, string>();
-  private usersByEmail = new Map<string, UserProfileDTO>();
-  private usersById = new Map<string, UserProfileDTO>();
-  private sessions = new Map<string, { userId: string; expiresAt: Date }>();
-  private otps = new Map<string, { codeHash: string; expiresAt: Date; consumed: boolean }>();
-  private contributionsByEmail = new Map<string, ContributionCardDTO[]>();
+  private recoveryTokensByHash = new Map<string, MemoryRecoveryTokenRecord>();
   private mutex: Promise<void> = Promise.resolve();
 
   constructor() {
@@ -105,33 +119,6 @@ export class InMemoryTransactionalStore implements BookingDataStore {
     for (const p of DEFAULT_PROMOS) {
       this.promos.set(p.code, { ...p });
     }
-    const demoUser: UserProfileDTO = {
-      id: crypto.randomUUID(),
-      email: DEMO_PROFILE.email,
-      fullName: DEMO_PROFILE.fullName,
-      phone: DEMO_PROFILE.phone,
-      createdAt: new Date('2026-01-15T12:00:00Z').toISOString(),
-    };
-    this.usersByEmail.set(DEMO_PROFILE.emailNormalized, demoUser);
-    this.usersById.set(demoUser.id, demoUser);
-    this.seedContributionsForEmail(DEMO_PROFILE.emailNormalized);
-  }
-
-  private seedContributionsForEmail(emailNormalized: string): void {
-    if (this.contributionsByEmail.has(emailNormalized)) return;
-    this.contributionsByEmail.set(
-      emailNormalized,
-      SEEDED_CONTRIBUTIONS.map((c) => ({
-        id: crypto.randomUUID(),
-        title: c.title,
-        organization: c.organization,
-        category: c.category,
-        amountCents: c.amountCents,
-        contributedOn: c.contributedOn,
-        summary: c.summary,
-        impactBadge: c.impactBadge,
-      })),
-    );
   }
 
   private async withLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -474,7 +461,6 @@ export class InMemoryTransactionalStore implements BookingDataStore {
       const record: MemoryBookingRecord = {
         bookingId,
         reference,
-        userId: input.userId,
         mode: input.mode,
         status,
         booker: {
@@ -697,116 +683,123 @@ export class InMemoryTransactionalStore implements BookingDataStore {
     return rec?.simulatedEmail ?? null;
   }
 
-  async createOrRefreshOtp(params: {
-    email: string;
-    codeHash: string;
-    expiresAt: Date;
-  }): Promise<void> {
-    const norm = normalizeEmail(params.email);
-    this.otps.set(norm, {
-      codeHash: params.codeHash,
-      expiresAt: params.expiresAt,
-      consumed: false,
-    });
-  }
+  async requestTicketRecovery(
+    input: RequestTicketRecoveryInput,
+  ): Promise<RequestTicketRecoveryResult | null> {
+    return this.withLock(async () => {
+      this.releaseExpiredInternal(input.now);
+      const emailNorm = normalizeEmail(input.email);
 
-  async verifyOtpAndCreateSession(params: {
-    email: string;
-    codeHash: string;
-    sessionTokenHash: string;
-    sessionExpiresAt: Date;
-    now: Date;
-    fullName?: string;
-    phone?: string;
-  }): Promise<UserProfileDTO | null> {
-    const norm = normalizeEmail(params.email);
-    const otp = this.otps.get(norm);
-    if (!otp || otp.consumed || otp.codeHash !== params.codeHash || otp.expiresAt <= params.now) {
-      return null;
-    }
-    otp.consumed = true;
+      const matched = [...this.bookings.values()]
+        .filter(
+          (rec) =>
+            rec.status === 'confirmed' &&
+            rec.booker.emailNormalized === emailNorm &&
+            extractPhoneLast4(rec.booker.phone) === input.phoneLast4,
+        )
+        .sort((a, b) => {
+          const aTime = (a.confirmedAt ?? a.createdAt).getTime();
+          const bTime = (b.confirmedAt ?? b.createdAt).getTime();
+          return bTime - aTime;
+        });
 
-    let user = this.usersByEmail.get(norm);
-    if (!user) {
-      user = {
-        id: crypto.randomUUID(),
-        email: params.email.trim(),
-        fullName:
-          params.fullName?.trim() || norm.split('@')[0]?.replace(/[._-]/g, ' ') || 'Temple Guest',
-        phone: params.phone?.trim() || '+1 469-555-0100',
-        createdAt: params.now.toISOString(),
+      if (matched.length === 0) {
+        return null;
+      }
+
+      const recoveryAccessUrl = `/ticket-access/${input.rawToken}`;
+      let simulatedSmsBody: string | null = null;
+
+      if (input.deliveryChannel === 'email') {
+        for (const rec of matched) {
+          const invoiceNumber = rec.invoice?.invoiceNumber ?? generateInvoiceNumber();
+          const rendered = renderConfirmationEmail({
+            bookingId: rec.bookingId,
+            reference: rec.reference,
+            bookerName: rec.booker.fullName,
+            bookerEmail: rec.booker.email,
+            invoiceNumber,
+            subtotalCents: rec.subtotalCents,
+            discountCents: rec.discountCents,
+            totalCents: rec.totalCents,
+            promoCode: rec.promoCode,
+            passes: rec.passes,
+            lines: rec.lines,
+            recoveryAccessUrl,
+            passesDownloadUrl: `/api/tickets/access/${input.rawToken}/bookings/${rec.bookingId}/passes.pdf`,
+            invoiceDownloadUrl: `/api/tickets/access/${input.rawToken}/bookings/${rec.bookingId}/invoice.pdf`,
+            recoveryExpiresInMinutes: input.expiresInMinutes,
+          });
+
+          rec.simulatedEmail = {
+            bookingId: rec.bookingId,
+            toEmail: rendered.toEmail,
+            fromEmail: rendered.fromEmail,
+            subject: rendered.subject,
+            sentAt: input.now.toISOString(),
+            simulatedMessageId: generateSimulatedMessageId(),
+            htmlBody: rendered.htmlBody,
+            attachments: rendered.attachments,
+          };
+        }
+      } else {
+        const refs = matched.map((m) => m.reference).join(', ');
+        simulatedSmsBody = `Sharad Utsav (${refs}): Download your Festival Pass & Invoice at ${recoveryAccessUrl} (expires in ${input.expiresInMinutes} min).`;
+      }
+
+      this.recoveryTokensByHash.set(input.tokenHash, {
+        tokenHash: input.tokenHash,
+        emailNormalized: emailNorm,
+        phoneLast4: input.phoneLast4,
+        deliveryChannel: input.deliveryChannel,
+        bookingIds: matched.map((m) => m.bookingId),
+        simulatedSmsBody,
+        expiresAt: input.expiresAt,
+        createdAt: input.now,
+      });
+
+      const maskedDestination =
+        input.deliveryChannel === 'email'
+          ? maskEmailAddress(matched[0]!.booker.email)
+          : maskPhoneLast4(input.phoneLast4);
+
+      return {
+        matchedOrdersCount: matched.length,
+        maskedDestination,
+        simulatedSmsBody,
       };
-      this.usersByEmail.set(norm, user);
-      this.usersById.set(user.id, user);
-    }
-
-    this.seedContributionsForEmail(norm);
-    this.sessions.set(params.sessionTokenHash, {
-      userId: user.id,
-      expiresAt: params.sessionExpiresAt,
     });
-
-    return user;
   }
 
-  async createDemoSession(params: {
-    sessionTokenHash: string;
-    sessionExpiresAt: Date;
-  }): Promise<UserProfileDTO> {
-    const user = this.usersByEmail.get(DEMO_PROFILE.emailNormalized)!;
-    this.sessions.set(params.sessionTokenHash, {
-      userId: user.id,
-      expiresAt: params.sessionExpiresAt,
-    });
-    return user;
-  }
-
-  async getUserBySessionToken(tokenHash: string, now: Date): Promise<UserProfileDTO | null> {
-    const sess = this.sessions.get(tokenHash);
-    if (!sess || sess.expiresAt <= now) return null;
-    return this.usersById.get(sess.userId) ?? null;
-  }
-
-  async deleteSession(tokenHash: string): Promise<void> {
-    this.sessions.delete(tokenHash);
-  }
-
-  async updateUserProfile(
-    userId: string,
-    updates: { fullName: string; phone: string },
-  ): Promise<UserProfileDTO> {
-    const user = this.usersById.get(userId);
-    if (!user) throw new NotFoundError('User profile not found.');
-    const updated: UserProfileDTO = {
-      ...user,
-      fullName: updates.fullName.trim(),
-      phone: updates.phone.trim(),
-    };
-    this.usersById.set(userId, updated);
-    this.usersByEmail.set(normalizeEmail(updated.email), updated);
-    return updated;
-  }
-
-  async listBookingsForEmail(
-    emailNormalized: string,
+  async getBookingsByRecoveryToken(
+    tokenHash: string,
     now: Date,
-  ): Promise<BookingDetailResponseDTO[]> {
+  ): Promise<TicketRecoveryLookupResult> {
     return this.withLock(async () => {
       this.releaseExpiredInternal(now);
-      return [...this.bookings.values()]
-        .filter(
-          (b) =>
-            b.booker.emailNormalized === emailNormalized &&
-            (b.status === 'confirmed' || b.status === 'pending_payment'),
-        )
-        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
-        .map((b) => this.toDetailDto(b));
-    });
-  }
+      const tokenRec = this.recoveryTokensByHash.get(tokenHash);
+      if (!tokenRec) {
+        return { status: 'invalid' };
+      }
+      if (tokenRec.expiresAt <= now) {
+        return { status: 'expired' };
+      }
 
-  async listContributionsForEmail(emailNormalized: string): Promise<ContributionCardDTO[]> {
-    this.seedContributionsForEmail(emailNormalized);
-    return this.contributionsByEmail.get(emailNormalized) ?? [];
+      const bookings = tokenRec.bookingIds
+        .map((id) => this.bookings.get(id))
+        .filter((rec): rec is MemoryBookingRecord => Boolean(rec && rec.status === 'confirmed'))
+        .map((rec) => this.toDetailDto(rec));
+
+      if (bookings.length === 0) {
+        return { status: 'invalid' };
+      }
+
+      return {
+        status: 'ok',
+        expiresAt: tokenRec.expiresAt.toISOString(),
+        bookings,
+      };
+    });
   }
 
   async resetInventoryToDefaults(): Promise<void> {

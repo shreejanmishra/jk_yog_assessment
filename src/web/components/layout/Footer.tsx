@@ -1,4 +1,5 @@
 import React from 'react';
+import { Link } from 'react-router-dom';
 import { EVENT_METADATA } from '@domain/index';
 
 export function Footer(): React.ReactElement {
@@ -32,9 +33,16 @@ export function Footer(): React.ReactElement {
           </p>
         </div>
         <div>
-          <p className="font-medium text-white">Questions</p>
+          <p className="font-medium text-white">Tickets &amp; support</p>
           <p className="mt-2 leading-relaxed text-white/60">
-            Visit the temple office, or ask any volunteer at the main gate during the festival.
+            Closed your browser or deleted your confirmation email?{' '}
+            <Link
+              to="/find-ticket"
+              className="font-medium text-bright-gold underline-offset-4 hover:underline"
+            >
+              Find my ticket
+            </Link>{' '}
+            to resend your pass and invoice.
           </p>
         </div>
       </div>

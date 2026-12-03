@@ -1,5 +1,4 @@
 import crypto from "node:crypto";
-import cookieParser from "cookie-parser";
 import express from "express";
 import rateLimit from "express-rate-limit";
 import helmet from "helmet";
@@ -11,7 +10,7 @@ import dotenv from "dotenv";
 import "drizzle-orm/node-postgres";
 import pg from "pg";
 import { sql } from "drizzle-orm";
-import { pgEnum, pgTable, timestamp, text, uuid, uniqueIndex, index, integer, boolean, jsonb, check, smallint } from "drizzle-orm/pg-core";
+import { pgEnum, pgTable, timestamp, integer, text, uuid, uniqueIndex, boolean, jsonb, check, smallint, index } from "drizzle-orm/pg-core";
 const ApiIssueSchema = z.object({
   path: z.string(),
   code: z.string(),
@@ -274,52 +273,22 @@ z.object({
     })
   )
 });
-const UserProfileSchema = z.object({
-  id: z.string().uuid(),
-  email: z.string().email(),
-  fullName: z.string(),
-  phone: z.string(),
-  createdAt: z.string()
-});
-const RequestOtpSchema = z.object({
-  email: z.string().email(),
-  fullName: z.string().min(2).max(120).optional(),
-  phone: z.string().max(30).optional()
+const DeliveryChannelSchema = z.enum(["email", "sms"]);
+const FindTicketLookupRequestSchema = z.object({
+  email: z.string().trim().email("Enter the email address used during checkout."),
+  phoneLast4: z.string().trim().regex(/^\d{4}$/, "Enter the last 4 digits of the phone number used during checkout."),
+  deliveryChannel: DeliveryChannelSchema.default("email")
 });
 z.object({
-  sent: z.boolean(),
-  email: z.string().email(),
-  simulatedOtpCode: z.string(),
-  expiresInMinutes: z.number().int().positive()
-});
-const VerifyOtpSchema = z.object({
-  email: z.string().email(),
-  code: z.string().trim().length(6),
-  fullName: z.string().min(2).max(120).optional(),
-  phone: z.string().max(30).optional()
+  dispatched: z.literal(true),
+  deliveryChannel: DeliveryChannelSchema,
+  maskedDestination: z.string(),
+  matchedOrdersCount: z.number().int().positive(),
+  expiresInMinutes: z.number().int().positive(),
+  message: z.string()
 });
 z.object({
-  authenticated: z.boolean(),
-  user: UserProfileSchema.nullable()
-});
-const UpdateProfileSchema = z.object({
-  fullName: z.string().trim().min(2).max(120),
-  phone: z.string().trim().min(7).max(30)
-});
-const ContributionCardSchema = z.object({
-  id: z.string().uuid(),
-  title: z.string(),
-  organization: z.string(),
-  category: z.enum(["charity", "seva", "event"]),
-  amountCents: z.number().int().nonnegative().nullable(),
-  contributedOn: z.string(),
-  summary: z.string(),
-  impactBadge: z.string()
-});
-z.object({
-  contributions: z.array(ContributionCardSchema)
-});
-z.object({
+  expiresAt: z.string(),
   bookings: z.array(BookingDetailResponseSchema)
 });
 function cents(amount) {
@@ -1648,8 +1617,8 @@ class PaymentDeclinedError extends AppError {
   }
 }
 class NotFoundError extends AppError {
-  constructor(message = "The requested resource was not found.") {
-    super({ statusCode: 404, code: "NOT_FOUND", message });
+  constructor(message = "The requested resource was not found.", code = "NOT_FOUND") {
+    super({ statusCode: 404, code, message });
   }
 }
 class ConflictError extends AppError {
@@ -1730,11 +1699,29 @@ function generateInvoiceNumber() {
 function generateSimulatedMessageId() {
   return `sim_msg_${crypto.randomBytes(8).toString("hex")}`;
 }
-function generateSessionToken() {
+function generateRecoveryToken() {
   return crypto.randomBytes(32).toString("base64url");
 }
-function generateSixDigitOtp() {
-  return String(crypto.randomInt(1e5, 1e6));
+function extractPhoneLast4(phone) {
+  const digits = phone.replace(/\D/g, "");
+  return digits.length >= 4 ? digits.slice(-4) : "";
+}
+function maskEmailAddress(email) {
+  const trimmed = email.trim();
+  const atIndex = trimmed.indexOf("@");
+  if (atIndex <= 0) {
+    return "***";
+  }
+  const local = trimmed.slice(0, atIndex);
+  const domain = trimmed.slice(atIndex + 1);
+  if (local.length <= 2) {
+    return `${local[0] ?? "*"}***@${domain}`;
+  }
+  const stars = "*".repeat(Math.min(4, Math.max(2, local.length - 2)));
+  return `${local[0]}${stars}${local[local.length - 1]}@${domain}`;
+}
+function maskPhoneLast4(phoneLast4) {
+  return `***-***-${phoneLast4}`;
 }
 function sha256Hex(value) {
   const secret = process.env.SESSION_SECRET?.trim() || "sharad-utsav-default-dev-secret";
@@ -1955,65 +1942,7 @@ const passKindEnum = pgEnum("pass_kind", [
 ]);
 const paymentMethodEnum = pgEnum("payment_method", ["card", "stripe"]);
 const paymentStatusEnum = pgEnum("payment_status", ["succeeded", "declined", "cancelled"]);
-const contributionCategoryEnum = pgEnum("contribution_category", [
-  "charity",
-  "seva",
-  "event"
-]);
 const emailStatusEnum = pgEnum("email_status", ["pending", "sent", "failed"]);
-const users = pgTable(
-  "users",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    email: text("email").notNull(),
-    emailNormalized: text("email_normalized").notNull(),
-    fullName: text("full_name").notNull(),
-    phone: text("phone").notNull(),
-    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull()
-  },
-  (t) => [uniqueIndex("users_email_normalized_idx").on(t.emailNormalized)]
-);
-pgTable(
-  "auth_otps",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    emailNormalized: text("email_normalized").notNull(),
-    codeHash: text("code_hash").notNull(),
-    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
-    consumedAt: timestamp("consumed_at", { withTimezone: true }),
-    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull()
-  },
-  (t) => [index("auth_otps_email_idx").on(t.emailNormalized)]
-);
-pgTable(
-  "user_sessions",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
-    tokenHash: text("token_hash").notNull(),
-    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
-    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull()
-  },
-  (t) => [uniqueIndex("user_sessions_token_hash_idx").on(t.tokenHash)]
-);
-pgTable(
-  "contributions",
-  {
-    id: uuid("id").defaultRandom().primaryKey(),
-    userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
-    emailNormalized: text("email_normalized").notNull(),
-    title: text("title").notNull(),
-    organization: text("organization").notNull(),
-    category: contributionCategoryEnum("category").notNull(),
-    amountCents: integer("amount_cents"),
-    contributedOn: text("contributed_on").notNull(),
-    summary: text("summary").notNull(),
-    impactBadge: text("impact_badge").notNull(),
-    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull()
-  },
-  (t) => [index("contributions_email_idx").on(t.emailNormalized)]
-);
 const events = pgTable(
   "events",
   {
@@ -2104,7 +2033,6 @@ const bookings = pgTable(
     id: uuid("id").defaultRandom().primaryKey(),
     reference: text("reference").notNull(),
     eventId: uuid("event_id").notNull().references(() => events.id),
-    userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
     mode: bookingModeEnum("mode").notNull(),
     status: bookingStatusEnum("status").notNull().default("pending_payment"),
     bookerFullName: text("booker_full_name").notNull(),
@@ -2240,6 +2168,24 @@ pgTable(
   },
   (t) => [uniqueIndex("email_outbox_booking_idx").on(t.bookingId)]
 );
+pgTable(
+  "ticket_recovery_tokens",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tokenHash: text("token_hash").notNull(),
+    emailNormalized: text("email_normalized").notNull(),
+    phoneLast4: text("phone_last4").notNull(),
+    deliveryChannel: text("delivery_channel").notNull(),
+    bookingIds: jsonb("booking_ids").$type().notNull(),
+    simulatedSmsBody: text("simulated_sms_body"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull()
+  },
+  (t) => [
+    uniqueIndex("ticket_recovery_tokens_hash_idx").on(t.tokenHash),
+    index("ticket_recovery_tokens_expires_idx").on(t.expiresAt)
+  ]
+);
 dotenv.config({ path: ".env.local" });
 dotenv.config();
 const { Pool } = pg;
@@ -2271,517 +2217,15 @@ function getPool() {
   }
   return poolInstance;
 }
-const DEMO_PROFILE = {
-  email: "devotee@radhakrishnatemple.net",
-  emailNormalized: "devotee@radhakrishnatemple.net",
-  fullName: "Shreejan Mishra",
-  phone: "+1 469-795-9130"
-};
-const SEEDED_CONTRIBUTIONS = [
-  {
-    title: "Annadanam Community Meal Seva",
-    organization: "Radha Krishna Temple · Allen, TX",
-    category: "seva",
-    amountCents: 10100,
-    contributedOn: "2026-10-20",
-    summary: "Sponsored freshly prepared sattvic prasad meals served to 250+ visitors during Diwali Mahotsav.",
-    impactBadge: "250+ Meals Served"
-  },
-  {
-    title: "Bal-Mukund Youth Education Scholarship Fund",
-    organization: "JKYog Charitable Initiatives",
-    category: "charity",
-    amountCents: 15100,
-    contributedOn: "2026-08-26",
-    summary: "Supported value-based cultural workshops, books, and learning kits for children during Janmashtami.",
-    impactBadge: "Youth Education"
-  },
-  {
-    title: "Health & Wellness Free Yoga Camp Volunteer",
-    organization: "Dallas–Fort Worth Community Outreach",
-    category: "event",
-    amountCents: null,
-    contributedOn: "2026-06-21",
-    summary: "Contributed 12 volunteer hours coordinating registration, hydration desks, and senior citizen seating.",
-    impactBadge: "12 Volunteer Hours"
-  }
-];
-const SCHEMA_DDL = `
-DO $$ BEGIN
-  CREATE TYPE product_category AS ENUM ('admission', 'extra');
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-
-DO $$ BEGIN
-  CREATE TYPE age_band AS ENUM ('infant', 'child', 'adult');
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-
-DO $$ BEGIN
-  CREATE TYPE pricing_unit AS ENUM ('flat', 'per_person_per_day', 'per_day', 'per_unit');
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-
-DO $$ BEGIN
-  CREATE TYPE day_rule AS ENUM ('choose_days', 'all_days', 'single_day', 'specific_days', 'none');
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-
-DO $$ BEGIN
-  CREATE TYPE promo_discount_type AS ENUM ('percent', 'fixed', 'child_admissions_free');
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-
-DO $$ BEGIN
-  CREATE TYPE booking_mode AS ENUM ('individual', 'group');
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-
-DO $$ BEGIN
-  CREATE TYPE booking_status AS ENUM ('pending_payment', 'confirmed', 'expired', 'cancelled');
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-
-DO $$ BEGIN
-  CREATE TYPE pass_kind AS ENUM ('day_pass', 'all_day', 'family_pass', 'free_infant');
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-
-DO $$ BEGIN
-  CREATE TYPE payment_method AS ENUM ('card', 'stripe');
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-
-DO $$ BEGIN
-  CREATE TYPE payment_status AS ENUM ('succeeded', 'declined', 'cancelled');
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-
-DO $$ BEGIN
-  CREATE TYPE contribution_category AS ENUM ('charity', 'seva', 'event');
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-
-DO $$ BEGIN
-  CREATE TYPE email_status AS ENUM ('pending', 'sent', 'failed');
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-
-CREATE TABLE IF NOT EXISTS users (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  email TEXT NOT NULL,
-  email_normalized TEXT NOT NULL UNIQUE,
-  full_name TEXT NOT NULL,
-  phone TEXT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS auth_otps (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  email_normalized TEXT NOT NULL,
-  code_hash TEXT NOT NULL,
-  expires_at TIMESTAMPTZ NOT NULL,
-  consumed_at TIMESTAMPTZ,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS auth_otps_email_idx ON auth_otps (email_normalized);
-
-CREATE TABLE IF NOT EXISTS user_sessions (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  token_hash TEXT NOT NULL UNIQUE,
-  expires_at TIMESTAMPTZ NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS contributions (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID REFERENCES users(id) ON DELETE SET NULL,
-  email_normalized TEXT NOT NULL,
-  title TEXT NOT NULL,
-  organization TEXT NOT NULL,
-  category contribution_category NOT NULL,
-  amount_cents INTEGER,
-  contributed_on TEXT NOT NULL,
-  summary TEXT NOT NULL,
-  impact_badge TEXT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS contributions_email_idx ON contributions (email_normalized);
-
-CREATE TABLE IF NOT EXISTS events (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  slug TEXT NOT NULL UNIQUE,
-  name TEXT NOT NULL,
-  venue TEXT NOT NULL,
-  address TEXT NOT NULL,
-  timezone TEXT NOT NULL DEFAULT 'America/Chicago',
-  currency TEXT NOT NULL DEFAULT 'USD',
-  starts_on TEXT NOT NULL,
-  ends_on TEXT NOT NULL,
-  age_reference_date TEXT NOT NULL,
-  hold_minutes INTEGER NOT NULL DEFAULT 10,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS products (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  event_id UUID NOT NULL REFERENCES events(id) ON DELETE CASCADE,
-  code TEXT NOT NULL,
-  name TEXT NOT NULL,
-  description TEXT NOT NULL,
-  category product_category NOT NULL,
-  age_band TEXT,
-  pricing_unit pricing_unit NOT NULL,
-  day_rule day_rule NOT NULL,
-  allowed_dates JSONB,
-  unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0),
-  max_adults INTEGER,
-  max_children INTEGER,
-  sort_order INTEGER NOT NULL DEFAULT 0,
-  is_active BOOLEAN NOT NULL DEFAULT true,
-  UNIQUE (event_id, code)
-);
-
-CREATE TABLE IF NOT EXISTS inventory (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  product_id UUID NOT NULL UNIQUE REFERENCES products(id) ON DELETE CASCADE,
-  total INTEGER NOT NULL,
-  remaining INTEGER NOT NULL,
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  CONSTRAINT inventory_remaining_bounds CHECK (remaining >= 0 AND remaining <= total)
-);
-
-CREATE TABLE IF NOT EXISTS promo_codes (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  event_id UUID NOT NULL REFERENCES events(id) ON DELETE CASCADE,
-  code TEXT NOT NULL,
-  description TEXT NOT NULL,
-  discount_type promo_discount_type NOT NULL,
-  percent_bps INTEGER,
-  amount_cents INTEGER,
-  min_subtotal_exclusive_cents INTEGER,
-  valid_from_iso TEXT,
-  valid_until_iso TEXT,
-  max_uses INTEGER,
-  used_count INTEGER NOT NULL DEFAULT 0,
-  is_active BOOLEAN NOT NULL DEFAULT true,
-  UNIQUE (event_id, code),
-  CONSTRAINT promo_codes_usage_bounds CHECK (used_count >= 0 AND (max_uses IS NULL OR used_count <= max_uses))
-);
-ALTER TABLE promo_codes ADD COLUMN IF NOT EXISTS min_subtotal_exclusive_cents INTEGER;
-
-CREATE TABLE IF NOT EXISTS bookings (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  reference TEXT NOT NULL UNIQUE,
-  event_id UUID NOT NULL REFERENCES events(id),
-  user_id UUID REFERENCES users(id) ON DELETE SET NULL,
-  mode booking_mode NOT NULL,
-  status booking_status NOT NULL DEFAULT 'pending_payment',
-  booker_full_name TEXT NOT NULL,
-  booker_email TEXT NOT NULL,
-  booker_email_normalized TEXT NOT NULL,
-  booker_phone TEXT NOT NULL,
-  booker_age SMALLINT NOT NULL CHECK (booker_age >= 18),
-  promo_code_id UUID REFERENCES promo_codes(id),
-  promo_code_text TEXT,
-  subtotal_cents INTEGER NOT NULL CHECK (subtotal_cents >= 0),
-  discount_cents INTEGER NOT NULL CHECK (discount_cents >= 0),
-  total_cents INTEGER NOT NULL CHECK (total_cents >= 0),
-  currency TEXT NOT NULL DEFAULT 'USD',
-  payment_method payment_method NOT NULL,
-  idempotency_key TEXT NOT NULL UNIQUE,
-  request_hash TEXT NOT NULL,
-  hold_expires_at TIMESTAMPTZ NOT NULL,
-  confirmed_at TIMESTAMPTZ,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS bookings_status_hold_idx ON bookings (status, hold_expires_at);
-CREATE INDEX IF NOT EXISTS bookings_email_norm_idx ON bookings (booker_email_normalized);
-
-CREATE TABLE IF NOT EXISTS attendees (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  booking_id UUID NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
-  position SMALLINT NOT NULL,
-  pass_code TEXT NOT NULL UNIQUE,
-  is_booker BOOLEAN NOT NULL DEFAULT false,
-  selected_category age_band NOT NULL,
-  age_band age_band NOT NULL,
-  full_name TEXT NOT NULL,
-  email TEXT,
-  phone TEXT,
-  age SMALLINT NOT NULL CHECK (age >= 0 AND age <= 120),
-  pass_kind pass_kind NOT NULL,
-  pass_label TEXT NOT NULL,
-  valid_dates JSONB NOT NULL,
-  valid_dates_display TEXT NOT NULL,
-  extras_summary JSONB NOT NULL,
-  guardian_name TEXT,
-  guardian_phone TEXT,
-  CONSTRAINT attendees_minor_guardian_required CHECK (
-    age >= 18 OR (
-      guardian_name IS NOT NULL AND length(trim(guardian_name)) >= 2 AND
-      guardian_phone IS NOT NULL AND length(trim(guardian_phone)) >= 7 AND
-      lower(regexp_replace(trim(guardian_name), '[[:space:]]+', ' ', 'g')) <> lower(regexp_replace(trim(full_name), '[[:space:]]+', ' ', 'g')) AND
-      (phone IS NULL OR regexp_replace(guardian_phone, '[^0-9]', '', 'g') <> regexp_replace(phone, '[^0-9]', '', 'g'))
-    )
-  )
-);
-CREATE INDEX IF NOT EXISTS attendees_booking_idx ON attendees (booking_id);
-
-CREATE TABLE IF NOT EXISTS booking_lines (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  booking_id UUID NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
-  product_id UUID NOT NULL REFERENCES products(id),
-  product_code TEXT NOT NULL,
-  label TEXT NOT NULL,
-  event_date TEXT,
-  quantity INTEGER NOT NULL CHECK (quantity > 0),
-  unit_price_cents INTEGER NOT NULL,
-  line_total_cents INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS booking_lines_booking_idx ON booking_lines (booking_id);
-
-CREATE TABLE IF NOT EXISTS payments (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  booking_id UUID NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
-  method payment_method NOT NULL,
-  status payment_status NOT NULL,
-  amount_cents INTEGER NOT NULL,
-  card_last4 TEXT,
-  provider_ref TEXT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS payments_booking_idx ON payments (booking_id);
-
-CREATE TABLE IF NOT EXISTS invoices (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  booking_id UUID NOT NULL UNIQUE REFERENCES bookings(id) ON DELETE CASCADE,
-  invoice_number TEXT NOT NULL UNIQUE,
-  issued_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  billed_to_name TEXT NOT NULL,
-  billed_to_email TEXT NOT NULL,
-  billed_to_phone TEXT NOT NULL,
-  payment_method_label TEXT NOT NULL,
-  subtotal_cents INTEGER NOT NULL,
-  discount_cents INTEGER NOT NULL,
-  tax_cents INTEGER NOT NULL DEFAULT 0,
-  total_cents INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS email_outbox (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  booking_id UUID NOT NULL UNIQUE REFERENCES bookings(id) ON DELETE CASCADE,
-  to_email TEXT NOT NULL,
-  from_email TEXT NOT NULL,
-  subject TEXT NOT NULL,
-  html_body TEXT NOT NULL,
-  text_body TEXT NOT NULL,
-  attachments JSONB NOT NULL,
-  status email_status NOT NULL DEFAULT 'sent',
-  simulated_message_id TEXT NOT NULL,
-  sent_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-`;
-let bootstrapPromise = null;
-async function runSchemaMigrations(pool) {
-  await pool.query(SCHEMA_DDL);
-}
-async function seedDatabase(pool, options = {}) {
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    const eventRes = await client.query(
-      `INSERT INTO events (slug, name, venue, address, timezone, currency, starts_on, ends_on, age_reference_date, hold_minutes)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-       ON CONFLICT (slug) DO UPDATE SET
-         name = EXCLUDED.name,
-         venue = EXCLUDED.venue,
-         address = EXCLUDED.address,
-         starts_on = EXCLUDED.starts_on,
-         ends_on = EXCLUDED.ends_on,
-         age_reference_date = EXCLUDED.age_reference_date,
-         hold_minutes = EXCLUDED.hold_minutes
-       RETURNING id`,
-      [
-        EVENT_METADATA.slug,
-        EVENT_METADATA.name,
-        EVENT_METADATA.venue,
-        EVENT_METADATA.address,
-        EVENT_METADATA.timezone,
-        EVENT_METADATA.currency,
-        EVENT_METADATA.startsOn,
-        EVENT_METADATA.endsOn,
-        EVENT_METADATA.ageReferenceDate,
-        EVENT_METADATA.holdMinutes
-      ]
-    );
-    const eventId = eventRes.rows[0].id;
-    for (const item of DEFAULT_CATALOG) {
-      const prodRes = await client.query(
-        `INSERT INTO products (
-           event_id, code, name, description, category, age_band, pricing_unit,
-           day_rule, allowed_dates, unit_price_cents, max_adults, max_children, sort_order, is_active
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13, true)
-         ON CONFLICT (event_id, code) DO UPDATE SET
-           name = EXCLUDED.name,
-           description = EXCLUDED.description,
-           unit_price_cents = EXCLUDED.unit_price_cents,
-           allowed_dates = EXCLUDED.allowed_dates,
-           sort_order = EXCLUDED.sort_order
-         RETURNING id`,
-        [
-          eventId,
-          item.code,
-          item.name,
-          item.description,
-          item.category,
-          item.ageBand,
-          item.pricingUnit,
-          item.dayRule,
-          item.allowedDates ? JSON.stringify(item.allowedDates) : null,
-          item.unitPriceCents,
-          item.maxAdults,
-          item.maxChildren,
-          item.sortOrder
-        ]
-      );
-      const productId = prodRes.rows[0].id;
-      if (options.resetStock) {
-        await client.query(
-          `INSERT INTO inventory (product_id, total, remaining, updated_at)
-           VALUES ($1, $2, $3, now())
-           ON CONFLICT (product_id) DO UPDATE SET
-             total = EXCLUDED.total,
-             remaining = EXCLUDED.remaining,
-             updated_at = now()`,
-          [productId, item.totalStock, item.remainingStock]
-        );
-      } else {
-        await client.query(
-          `INSERT INTO inventory (product_id, total, remaining)
-           VALUES ($1, $2, $3)
-           ON CONFLICT (product_id) DO NOTHING`,
-          [productId, item.totalStock, item.remainingStock]
-        );
-      }
-    }
-    for (const promo of DEFAULT_PROMOS) {
-      if (options.resetStock) {
-        await client.query(
-          `INSERT INTO promo_codes (
-             event_id, code, description, discount_type, percent_bps, amount_cents,
-             min_subtotal_exclusive_cents, valid_from_iso, valid_until_iso, max_uses, used_count, is_active
-           )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-           ON CONFLICT (event_id, code) DO UPDATE SET
-             description = EXCLUDED.description,
-             min_subtotal_exclusive_cents = EXCLUDED.min_subtotal_exclusive_cents,
-             used_count = EXCLUDED.used_count,
-             max_uses = EXCLUDED.max_uses,
-             valid_until_iso = EXCLUDED.valid_until_iso,
-             is_active = EXCLUDED.is_active`,
-          [
-            eventId,
-            promo.code,
-            promo.description,
-            promo.discountType,
-            promo.percentBps,
-            promo.amountCents,
-            promo.minSubtotalExclusiveCents,
-            promo.validFromIso,
-            promo.validUntilIso,
-            promo.maxUses,
-            promo.usedCount,
-            promo.isActive
-          ]
-        );
-      } else {
-        await client.query(
-          `INSERT INTO promo_codes (
-             event_id, code, description, discount_type, percent_bps, amount_cents,
-             min_subtotal_exclusive_cents, valid_from_iso, valid_until_iso, max_uses, used_count, is_active
-           )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-           ON CONFLICT (event_id, code) DO UPDATE SET
-             description = EXCLUDED.description,
-             min_subtotal_exclusive_cents = EXCLUDED.min_subtotal_exclusive_cents`,
-          [
-            eventId,
-            promo.code,
-            promo.description,
-            promo.discountType,
-            promo.percentBps,
-            promo.amountCents,
-            promo.minSubtotalExclusiveCents,
-            promo.validFromIso,
-            promo.validUntilIso,
-            promo.maxUses,
-            promo.usedCount,
-            promo.isActive
-          ]
-        );
-      }
-    }
-    const userRes = await client.query(
-      `INSERT INTO users (email, email_normalized, full_name, phone)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (email_normalized) DO UPDATE SET
-         full_name = EXCLUDED.full_name
-       RETURNING id`,
-      [
-        DEMO_PROFILE.email,
-        DEMO_PROFILE.emailNormalized,
-        DEMO_PROFILE.fullName,
-        DEMO_PROFILE.phone
-      ]
-    );
-    const demoUserId = userRes.rows[0].id;
-    const existingContribs = await client.query(
-      `SELECT COUNT(*)::text AS count FROM contributions WHERE email_normalized = $1`,
-      [DEMO_PROFILE.emailNormalized]
-    );
-    if (Number(existingContribs.rows[0]?.count ?? "0") === 0) {
-      for (const c of SEEDED_CONTRIBUTIONS) {
-        await client.query(
-          `INSERT INTO contributions (
-             user_id, email_normalized, title, organization, category,
-             amount_cents, contributed_on, summary, impact_badge
-           )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-          [
-            demoUserId,
-            DEMO_PROFILE.emailNormalized,
-            c.title,
-            c.organization,
-            c.category,
-            c.amountCents,
-            c.contributedOn,
-            c.summary,
-            c.impactBadge
-          ]
-        );
-      }
-    }
-    await client.query("COMMIT");
-  } catch (err) {
-    await client.query("ROLLBACK");
-    throw err;
-  } finally {
-    client.release();
-  }
-}
-function ensureBootstrapped(pool) {
-  if (!bootstrapPromise) {
-    bootstrapPromise = (async () => {
-      await runSchemaMigrations(pool);
-      await seedDatabase(pool, { resetStock: false });
-    })().catch((err) => {
-      bootstrapPromise = null;
-      throw err;
-    });
-  }
-  return bootstrapPromise;
-}
 const SIMULATED_FROM_EMAIL = "Sharad Utsav Desk <bookings@sharadutsav.radhakrishnatemple.org>";
 function escapeHtml(raw) {
   return raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 function renderConfirmationEmail(input) {
-  const subject = `Booking Confirmed · ${EVENT_METADATA.name} (${input.reference})`;
-  const passesUrl = `/api/bookings/${input.bookingId}/passes.pdf`;
-  const invoiceUrl = `/api/bookings/${input.bookingId}/invoice.pdf`;
+  const isResend = Boolean(input.recoveryAccessUrl);
+  const subject = isResend ? `Resent Ticket & Invoice Links · ${EVENT_METADATA.name} (${input.reference})` : `Booking Confirmed · ${EVENT_METADATA.name} (${input.reference})`;
+  const passesUrl = input.passesDownloadUrl ?? `/api/bookings/${input.bookingId}/passes.pdf`;
+  const invoiceUrl = input.invoiceDownloadUrl ?? `/api/bookings/${input.bookingId}/invoice.pdf`;
   const passCardsHtml = input.passes.map((p) => {
     const guardianRow = p.guardianName && p.guardianPhone ? `<div style="margin-top:8px;padding:8px 10px;background:#F5E6C8;border-left:3px solid #BC9226;border-radius:4px;font-size:13px;color:#291900;">
                <strong>Guardian (Minor Safeguard):</strong> ${escapeHtml(p.guardianName)} · ${escapeHtml(p.guardianPhone)}
@@ -2812,6 +2256,27 @@ function renderConfirmationEmail(input) {
            <td style="padding:6px 0;font-size:13px;color:#1E7A29;">Promo Discount (${escapeHtml(input.promoCode ?? "APPLIED")})</td>
            <td style="padding:6px 0;font-size:13px;color:#1E7A29;text-align:right;font-weight:600;">-${formatUSD(cents(input.discountCents))}</td>
          </tr>` : "";
+  const recoveryBannerHtml = input.recoveryAccessUrl ? `
+      <div style="background:#FDF3E4;border:1px solid #BC9226;border-radius:10px;padding:16px;margin-bottom:18px;color:#291900;">
+        <div style="font-weight:700;font-size:14px;margin-bottom:6px;">Secure Ticket &amp; Invoice Recovery Link</div>
+        <div style="font-size:13px;color:#645743;margin-bottom:12px;">
+          This temporary link expires in ${input.recoveryExpiresInMinutes ?? 15} minutes for your security.
+        </div>
+        <a href="${escapeHtml(input.recoveryAccessUrl)}" style="display:inline-block;background:#C99B24;color:#291900;font-weight:700;font-size:13px;padding:10px 16px;border-radius:999px;text-decoration:none;">
+          Open Ticket &amp; Invoice Downloads
+        </a>
+      </div>
+    ` : "";
+  const downloadLinksHtml = `
+    <div style="margin-top:16px;display:flex;gap:12px;flex-wrap:wrap;">
+      <a href="${escapeHtml(passesUrl)}" style="display:inline-block;background:#C99B24;color:#291900;font-weight:700;font-size:13px;padding:9px 14px;border-radius:8px;text-decoration:none;">
+        Download Festival Pass (PDF)
+      </a>
+      <a href="${escapeHtml(invoiceUrl)}" style="display:inline-block;background:#FDF3E4;color:#291900;font-weight:700;font-size:13px;padding:9px 14px;border-radius:8px;border:1px solid #BC9226;text-decoration:none;">
+        Download Invoice (PDF)
+      </a>
+    </div>
+  `;
   const htmlBody = `
     <div style="font-family:Inter,Segoe UI,Arial,sans-serif;max-width:640px;margin:0 auto;background:#2C2C2C;color:#FFFFFF;border-radius:14px;overflow:hidden;border:1px solid #BC9226;">
       <div style="background:#291900;padding:24px;border-bottom:2px solid #C99B24;">
@@ -2821,8 +2286,9 @@ function renderConfirmationEmail(input) {
       </div>
       <div style="padding:24px;">
         <p style="margin:0 0 16px;font-size:15px;line-height:1.6;">
-          Namaste <strong>${escapeHtml(input.bookerName)}</strong>, your festival passes are confirmed! Your festival passes and itemized invoice (${escapeHtml(input.invoiceNumber)}) are attached below.
+          Namaste <strong>${escapeHtml(input.bookerName)}</strong>, ${isResend ? "here is a fresh copy of your confirmed festival passes and itemized invoice" : "your festival passes are confirmed! Your festival passes and itemized invoice"} (${escapeHtml(input.invoiceNumber)}).
         </p>
+        ${recoveryBannerHtml}
         <h2 style="font-family:Georgia,serif;font-size:18px;color:#D1AC3E;margin:20px 0 10px;">Issued Festival Passes (${input.passes.length})</h2>
         ${passCardsHtml}
         <div style="background:#FDF3E4;border-radius:10px;padding:16px;margin-top:18px;color:#291900;">
@@ -2840,6 +2306,7 @@ function renderConfirmationEmail(input) {
             </tr>
           </table>
         </div>
+        ${downloadLinksHtml}
         <p style="margin:18px 0 0;font-size:12px;color:#CCCCCC;">
           Venue: ${escapeHtml(EVENT_METADATA.venue)}, ${escapeHtml(EVENT_METADATA.address)} · Present QR code at the temple gate.
         </p>
@@ -2850,10 +2317,15 @@ function renderConfirmationEmail(input) {
     const g = p.guardianName && p.guardianPhone ? ` | Guardian: ${p.guardianName} (${p.guardianPhone})` : "";
     return `- ${p.fullName} [${p.passCode}]: ${p.passLabel} | Valid: ${p.validDatesDisplay} | Extras: ${p.extrasSummary.join(", ")}${g}`;
   }).join("\n");
-  const textBody = [
-    `${EVENT_METADATA.name} — Booking Confirmed (${input.reference})`,
+  const textLines = [
+    `${EVENT_METADATA.name} — ${isResend ? "Resent Ticket & Invoice Links" : "Booking Confirmed"} (${input.reference})`,
     `Venue: ${EVENT_METADATA.venue}, ${EVENT_METADATA.address}`,
     `Invoice: ${input.invoiceNumber}`,
+    ...input.recoveryAccessUrl ? [
+      `Temporary Download Page (${input.recoveryExpiresInMinutes ?? 15} min): ${input.recoveryAccessUrl}`
+    ] : [],
+    `Festival Pass PDF: ${passesUrl}`,
+    `Invoice PDF: ${invoiceUrl}`,
     "",
     "Passes:",
     textPasses,
@@ -2861,13 +2333,13 @@ function renderConfirmationEmail(input) {
     `Subtotal: ${formatUSD(cents(input.subtotalCents))}`,
     `Discount: -${formatUSD(cents(input.discountCents))}`,
     `Total Paid: ${formatUSD(cents(input.totalCents))}`
-  ].join("\n");
+  ];
   return {
     toEmail: input.bookerEmail,
     fromEmail: SIMULATED_FROM_EMAIL,
     subject,
     htmlBody,
-    textBody,
+    textBody: textLines.join("\n"),
     attachments: [
       {
         filename: `Sharad-Utsav-Passes-${input.reference}.pdf`,
@@ -2888,11 +2360,7 @@ class InMemoryTransactionalStore {
   promos = /* @__PURE__ */ new Map();
   bookings = /* @__PURE__ */ new Map();
   bookingIdByIdempotency = /* @__PURE__ */ new Map();
-  usersByEmail = /* @__PURE__ */ new Map();
-  usersById = /* @__PURE__ */ new Map();
-  sessions = /* @__PURE__ */ new Map();
-  otps = /* @__PURE__ */ new Map();
-  contributionsByEmail = /* @__PURE__ */ new Map();
+  recoveryTokensByHash = /* @__PURE__ */ new Map();
   mutex = Promise.resolve();
   constructor() {
     this.seedDefaults();
@@ -2906,32 +2374,6 @@ class InMemoryTransactionalStore {
     for (const p of DEFAULT_PROMOS) {
       this.promos.set(p.code, { ...p });
     }
-    const demoUser = {
-      id: crypto.randomUUID(),
-      email: DEMO_PROFILE.email,
-      fullName: DEMO_PROFILE.fullName,
-      phone: DEMO_PROFILE.phone,
-      createdAt: (/* @__PURE__ */ new Date("2026-01-15T12:00:00Z")).toISOString()
-    };
-    this.usersByEmail.set(DEMO_PROFILE.emailNormalized, demoUser);
-    this.usersById.set(demoUser.id, demoUser);
-    this.seedContributionsForEmail(DEMO_PROFILE.emailNormalized);
-  }
-  seedContributionsForEmail(emailNormalized) {
-    if (this.contributionsByEmail.has(emailNormalized)) return;
-    this.contributionsByEmail.set(
-      emailNormalized,
-      SEEDED_CONTRIBUTIONS.map((c) => ({
-        id: crypto.randomUUID(),
-        title: c.title,
-        organization: c.organization,
-        category: c.category,
-        amountCents: c.amountCents,
-        contributedOn: c.contributedOn,
-        summary: c.summary,
-        impactBadge: c.impactBadge
-      }))
-    );
   }
   async withLock(fn) {
     const prev = this.mutex;
@@ -3228,7 +2670,6 @@ class InMemoryTransactionalStore {
       const record = {
         bookingId,
         reference,
-        userId: input.userId,
         mode: input.mode,
         status,
         booker: {
@@ -3419,79 +2860,95 @@ class InMemoryTransactionalStore {
     const rec = this.bookings.get(bookingId);
     return rec?.simulatedEmail ?? null;
   }
-  async createOrRefreshOtp(params) {
-    const norm = normalizeEmail(params.email);
-    this.otps.set(norm, {
-      codeHash: params.codeHash,
-      expiresAt: params.expiresAt,
-      consumed: false
-    });
-  }
-  async verifyOtpAndCreateSession(params) {
-    const norm = normalizeEmail(params.email);
-    const otp = this.otps.get(norm);
-    if (!otp || otp.consumed || otp.codeHash !== params.codeHash || otp.expiresAt <= params.now) {
-      return null;
-    }
-    otp.consumed = true;
-    let user = this.usersByEmail.get(norm);
-    if (!user) {
-      user = {
-        id: crypto.randomUUID(),
-        email: params.email.trim(),
-        fullName: params.fullName?.trim() || norm.split("@")[0]?.replace(/[._-]/g, " ") || "Temple Guest",
-        phone: params.phone?.trim() || "+1 469-555-0100",
-        createdAt: params.now.toISOString()
+  async requestTicketRecovery(input) {
+    return this.withLock(async () => {
+      this.releaseExpiredInternal(input.now);
+      const emailNorm = normalizeEmail(input.email);
+      const matched = [...this.bookings.values()].filter(
+        (rec) => rec.status === "confirmed" && rec.booker.emailNormalized === emailNorm && extractPhoneLast4(rec.booker.phone) === input.phoneLast4
+      ).sort((a, b) => {
+        const aTime = (a.confirmedAt ?? a.createdAt).getTime();
+        const bTime = (b.confirmedAt ?? b.createdAt).getTime();
+        return bTime - aTime;
+      });
+      if (matched.length === 0) {
+        return null;
+      }
+      const recoveryAccessUrl = `/ticket-access/${input.rawToken}`;
+      let simulatedSmsBody = null;
+      if (input.deliveryChannel === "email") {
+        for (const rec of matched) {
+          const invoiceNumber = rec.invoice?.invoiceNumber ?? generateInvoiceNumber();
+          const rendered = renderConfirmationEmail({
+            bookingId: rec.bookingId,
+            reference: rec.reference,
+            bookerName: rec.booker.fullName,
+            bookerEmail: rec.booker.email,
+            invoiceNumber,
+            subtotalCents: rec.subtotalCents,
+            discountCents: rec.discountCents,
+            totalCents: rec.totalCents,
+            promoCode: rec.promoCode,
+            passes: rec.passes,
+            lines: rec.lines,
+            recoveryAccessUrl,
+            passesDownloadUrl: `/api/tickets/access/${input.rawToken}/bookings/${rec.bookingId}/passes.pdf`,
+            invoiceDownloadUrl: `/api/tickets/access/${input.rawToken}/bookings/${rec.bookingId}/invoice.pdf`,
+            recoveryExpiresInMinutes: input.expiresInMinutes
+          });
+          rec.simulatedEmail = {
+            bookingId: rec.bookingId,
+            toEmail: rendered.toEmail,
+            fromEmail: rendered.fromEmail,
+            subject: rendered.subject,
+            sentAt: input.now.toISOString(),
+            simulatedMessageId: generateSimulatedMessageId(),
+            htmlBody: rendered.htmlBody,
+            attachments: rendered.attachments
+          };
+        }
+      } else {
+        const refs = matched.map((m) => m.reference).join(", ");
+        simulatedSmsBody = `Sharad Utsav (${refs}): Download your Festival Pass & Invoice at ${recoveryAccessUrl} (expires in ${input.expiresInMinutes} min).`;
+      }
+      this.recoveryTokensByHash.set(input.tokenHash, {
+        tokenHash: input.tokenHash,
+        emailNormalized: emailNorm,
+        phoneLast4: input.phoneLast4,
+        deliveryChannel: input.deliveryChannel,
+        bookingIds: matched.map((m) => m.bookingId),
+        simulatedSmsBody,
+        expiresAt: input.expiresAt,
+        createdAt: input.now
+      });
+      const maskedDestination = input.deliveryChannel === "email" ? maskEmailAddress(matched[0].booker.email) : maskPhoneLast4(input.phoneLast4);
+      return {
+        matchedOrdersCount: matched.length,
+        maskedDestination,
+        simulatedSmsBody
       };
-      this.usersByEmail.set(norm, user);
-      this.usersById.set(user.id, user);
-    }
-    this.seedContributionsForEmail(norm);
-    this.sessions.set(params.sessionTokenHash, {
-      userId: user.id,
-      expiresAt: params.sessionExpiresAt
     });
-    return user;
   }
-  async createDemoSession(params) {
-    const user = this.usersByEmail.get(DEMO_PROFILE.emailNormalized);
-    this.sessions.set(params.sessionTokenHash, {
-      userId: user.id,
-      expiresAt: params.sessionExpiresAt
-    });
-    return user;
-  }
-  async getUserBySessionToken(tokenHash, now) {
-    const sess = this.sessions.get(tokenHash);
-    if (!sess || sess.expiresAt <= now) return null;
-    return this.usersById.get(sess.userId) ?? null;
-  }
-  async deleteSession(tokenHash) {
-    this.sessions.delete(tokenHash);
-  }
-  async updateUserProfile(userId, updates) {
-    const user = this.usersById.get(userId);
-    if (!user) throw new NotFoundError("User profile not found.");
-    const updated = {
-      ...user,
-      fullName: updates.fullName.trim(),
-      phone: updates.phone.trim()
-    };
-    this.usersById.set(userId, updated);
-    this.usersByEmail.set(normalizeEmail(updated.email), updated);
-    return updated;
-  }
-  async listBookingsForEmail(emailNormalized, now) {
+  async getBookingsByRecoveryToken(tokenHash, now) {
     return this.withLock(async () => {
       this.releaseExpiredInternal(now);
-      return [...this.bookings.values()].filter(
-        (b) => b.booker.emailNormalized === emailNormalized && (b.status === "confirmed" || b.status === "pending_payment")
-      ).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).map((b) => this.toDetailDto(b));
+      const tokenRec = this.recoveryTokensByHash.get(tokenHash);
+      if (!tokenRec) {
+        return { status: "invalid" };
+      }
+      if (tokenRec.expiresAt <= now) {
+        return { status: "expired" };
+      }
+      const bookings2 = tokenRec.bookingIds.map((id) => this.bookings.get(id)).filter((rec) => Boolean(rec && rec.status === "confirmed")).map((rec) => this.toDetailDto(rec));
+      if (bookings2.length === 0) {
+        return { status: "invalid" };
+      }
+      return {
+        status: "ok",
+        expiresAt: tokenRec.expiresAt.toISOString(),
+        bookings: bookings2
+      };
     });
-  }
-  async listContributionsForEmail(emailNormalized) {
-    this.seedContributionsForEmail(emailNormalized);
-    return this.contributionsByEmail.get(emailNormalized) ?? [];
   }
   async resetInventoryToDefaults() {
     return this.withLock(async () => {
@@ -3508,6 +2965,400 @@ class InMemoryTransactionalStore {
       }
     });
   }
+}
+const SCHEMA_DDL = `
+DO $$ BEGIN
+  CREATE TYPE product_category AS ENUM ('admission', 'extra');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+  CREATE TYPE age_band AS ENUM ('infant', 'child', 'adult');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+  CREATE TYPE pricing_unit AS ENUM ('flat', 'per_person_per_day', 'per_day', 'per_unit');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+  CREATE TYPE day_rule AS ENUM ('choose_days', 'all_days', 'single_day', 'specific_days', 'none');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+  CREATE TYPE promo_discount_type AS ENUM ('percent', 'fixed', 'child_admissions_free');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+  CREATE TYPE booking_mode AS ENUM ('individual', 'group');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+  CREATE TYPE booking_status AS ENUM ('pending_payment', 'confirmed', 'expired', 'cancelled');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+  CREATE TYPE pass_kind AS ENUM ('day_pass', 'all_day', 'family_pass', 'free_infant');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+  CREATE TYPE payment_method AS ENUM ('card', 'stripe');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+  CREATE TYPE payment_status AS ENUM ('succeeded', 'declined', 'cancelled');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+  CREATE TYPE email_status AS ENUM ('pending', 'sent', 'failed');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+CREATE TABLE IF NOT EXISTS events (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  venue TEXT NOT NULL,
+  address TEXT NOT NULL,
+  timezone TEXT NOT NULL DEFAULT 'America/Chicago',
+  currency TEXT NOT NULL DEFAULT 'USD',
+  starts_on TEXT NOT NULL,
+  ends_on TEXT NOT NULL,
+  age_reference_date TEXT NOT NULL,
+  hold_minutes INTEGER NOT NULL DEFAULT 10,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS products (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  event_id UUID NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  code TEXT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL,
+  category product_category NOT NULL,
+  age_band TEXT,
+  pricing_unit pricing_unit NOT NULL,
+  day_rule day_rule NOT NULL,
+  allowed_dates JSONB,
+  unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0),
+  max_adults INTEGER,
+  max_children INTEGER,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  UNIQUE (event_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS inventory (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  product_id UUID NOT NULL UNIQUE REFERENCES products(id) ON DELETE CASCADE,
+  total INTEGER NOT NULL,
+  remaining INTEGER NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT inventory_remaining_bounds CHECK (remaining >= 0 AND remaining <= total)
+);
+
+CREATE TABLE IF NOT EXISTS promo_codes (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  event_id UUID NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  code TEXT NOT NULL,
+  description TEXT NOT NULL,
+  discount_type promo_discount_type NOT NULL,
+  percent_bps INTEGER,
+  amount_cents INTEGER,
+  min_subtotal_exclusive_cents INTEGER,
+  valid_from_iso TEXT,
+  valid_until_iso TEXT,
+  max_uses INTEGER,
+  used_count INTEGER NOT NULL DEFAULT 0,
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  UNIQUE (event_id, code),
+  CONSTRAINT promo_codes_usage_bounds CHECK (used_count >= 0 AND (max_uses IS NULL OR used_count <= max_uses))
+);
+ALTER TABLE promo_codes ADD COLUMN IF NOT EXISTS min_subtotal_exclusive_cents INTEGER;
+
+CREATE TABLE IF NOT EXISTS bookings (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  reference TEXT NOT NULL UNIQUE,
+  event_id UUID NOT NULL REFERENCES events(id),
+  mode booking_mode NOT NULL,
+  status booking_status NOT NULL DEFAULT 'pending_payment',
+  booker_full_name TEXT NOT NULL,
+  booker_email TEXT NOT NULL,
+  booker_email_normalized TEXT NOT NULL,
+  booker_phone TEXT NOT NULL,
+  booker_age SMALLINT NOT NULL CHECK (booker_age >= 18),
+  promo_code_id UUID REFERENCES promo_codes(id),
+  promo_code_text TEXT,
+  subtotal_cents INTEGER NOT NULL CHECK (subtotal_cents >= 0),
+  discount_cents INTEGER NOT NULL CHECK (discount_cents >= 0),
+  total_cents INTEGER NOT NULL CHECK (total_cents >= 0),
+  currency TEXT NOT NULL DEFAULT 'USD',
+  payment_method payment_method NOT NULL,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  request_hash TEXT NOT NULL,
+  hold_expires_at TIMESTAMPTZ NOT NULL,
+  confirmed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS bookings_status_hold_idx ON bookings (status, hold_expires_at);
+CREATE INDEX IF NOT EXISTS bookings_email_norm_idx ON bookings (booker_email_normalized);
+
+CREATE TABLE IF NOT EXISTS attendees (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  booking_id UUID NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+  position SMALLINT NOT NULL,
+  pass_code TEXT NOT NULL UNIQUE,
+  is_booker BOOLEAN NOT NULL DEFAULT false,
+  selected_category age_band NOT NULL,
+  age_band age_band NOT NULL,
+  full_name TEXT NOT NULL,
+  email TEXT,
+  phone TEXT,
+  age SMALLINT NOT NULL CHECK (age >= 0 AND age <= 120),
+  pass_kind pass_kind NOT NULL,
+  pass_label TEXT NOT NULL,
+  valid_dates JSONB NOT NULL,
+  valid_dates_display TEXT NOT NULL,
+  extras_summary JSONB NOT NULL,
+  guardian_name TEXT,
+  guardian_phone TEXT,
+  CONSTRAINT attendees_minor_guardian_required CHECK (
+    age >= 18 OR (
+      guardian_name IS NOT NULL AND length(trim(guardian_name)) >= 2 AND
+      guardian_phone IS NOT NULL AND length(trim(guardian_phone)) >= 7 AND
+      lower(regexp_replace(trim(guardian_name), '[[:space:]]+', ' ', 'g')) <> lower(regexp_replace(trim(full_name), '[[:space:]]+', ' ', 'g')) AND
+      (phone IS NULL OR regexp_replace(guardian_phone, '[^0-9]', '', 'g') <> regexp_replace(phone, '[^0-9]', '', 'g'))
+    )
+  )
+);
+CREATE INDEX IF NOT EXISTS attendees_booking_idx ON attendees (booking_id);
+
+CREATE TABLE IF NOT EXISTS booking_lines (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  booking_id UUID NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+  product_id UUID NOT NULL REFERENCES products(id),
+  product_code TEXT NOT NULL,
+  label TEXT NOT NULL,
+  event_date TEXT,
+  quantity INTEGER NOT NULL CHECK (quantity > 0),
+  unit_price_cents INTEGER NOT NULL,
+  line_total_cents INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS booking_lines_booking_idx ON booking_lines (booking_id);
+
+CREATE TABLE IF NOT EXISTS payments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  booking_id UUID NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+  method payment_method NOT NULL,
+  status payment_status NOT NULL,
+  amount_cents INTEGER NOT NULL,
+  card_last4 TEXT,
+  provider_ref TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS payments_booking_idx ON payments (booking_id);
+
+CREATE TABLE IF NOT EXISTS invoices (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  booking_id UUID NOT NULL UNIQUE REFERENCES bookings(id) ON DELETE CASCADE,
+  invoice_number TEXT NOT NULL UNIQUE,
+  issued_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  billed_to_name TEXT NOT NULL,
+  billed_to_email TEXT NOT NULL,
+  billed_to_phone TEXT NOT NULL,
+  payment_method_label TEXT NOT NULL,
+  subtotal_cents INTEGER NOT NULL,
+  discount_cents INTEGER NOT NULL,
+  tax_cents INTEGER NOT NULL DEFAULT 0,
+  total_cents INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS email_outbox (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  booking_id UUID NOT NULL UNIQUE REFERENCES bookings(id) ON DELETE CASCADE,
+  to_email TEXT NOT NULL,
+  from_email TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  html_body TEXT NOT NULL,
+  text_body TEXT NOT NULL,
+  attachments JSONB NOT NULL,
+  status email_status NOT NULL DEFAULT 'sent',
+  simulated_message_id TEXT NOT NULL,
+  sent_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS ticket_recovery_tokens (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  token_hash TEXT NOT NULL UNIQUE,
+  email_normalized TEXT NOT NULL,
+  phone_last4 TEXT NOT NULL,
+  delivery_channel TEXT NOT NULL,
+  booking_ids JSONB NOT NULL,
+  simulated_sms_body TEXT,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ticket_recovery_tokens_hash_idx ON ticket_recovery_tokens (token_hash);
+CREATE INDEX IF NOT EXISTS ticket_recovery_tokens_expires_idx ON ticket_recovery_tokens (expires_at);
+`;
+let bootstrapPromise = null;
+async function runSchemaMigrations(pool) {
+  await pool.query(SCHEMA_DDL);
+}
+async function seedDatabase(pool, options = {}) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const eventRes = await client.query(
+      `INSERT INTO events (slug, name, venue, address, timezone, currency, starts_on, ends_on, age_reference_date, hold_minutes)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       ON CONFLICT (slug) DO UPDATE SET
+         name = EXCLUDED.name,
+         venue = EXCLUDED.venue,
+         address = EXCLUDED.address,
+         starts_on = EXCLUDED.starts_on,
+         ends_on = EXCLUDED.ends_on,
+         age_reference_date = EXCLUDED.age_reference_date,
+         hold_minutes = EXCLUDED.hold_minutes
+       RETURNING id`,
+      [
+        EVENT_METADATA.slug,
+        EVENT_METADATA.name,
+        EVENT_METADATA.venue,
+        EVENT_METADATA.address,
+        EVENT_METADATA.timezone,
+        EVENT_METADATA.currency,
+        EVENT_METADATA.startsOn,
+        EVENT_METADATA.endsOn,
+        EVENT_METADATA.ageReferenceDate,
+        EVENT_METADATA.holdMinutes
+      ]
+    );
+    const eventId = eventRes.rows[0].id;
+    for (const item of DEFAULT_CATALOG) {
+      const prodRes = await client.query(
+        `INSERT INTO products (
+           event_id, code, name, description, category, age_band, pricing_unit,
+           day_rule, allowed_dates, unit_price_cents, max_adults, max_children, sort_order, is_active
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13, true)
+         ON CONFLICT (event_id, code) DO UPDATE SET
+           name = EXCLUDED.name,
+           description = EXCLUDED.description,
+           unit_price_cents = EXCLUDED.unit_price_cents,
+           allowed_dates = EXCLUDED.allowed_dates,
+           sort_order = EXCLUDED.sort_order
+         RETURNING id`,
+        [
+          eventId,
+          item.code,
+          item.name,
+          item.description,
+          item.category,
+          item.ageBand,
+          item.pricingUnit,
+          item.dayRule,
+          item.allowedDates ? JSON.stringify(item.allowedDates) : null,
+          item.unitPriceCents,
+          item.maxAdults,
+          item.maxChildren,
+          item.sortOrder
+        ]
+      );
+      const productId = prodRes.rows[0].id;
+      if (options.resetStock) {
+        await client.query(
+          `INSERT INTO inventory (product_id, total, remaining, updated_at)
+           VALUES ($1, $2, $3, now())
+           ON CONFLICT (product_id) DO UPDATE SET
+             total = EXCLUDED.total,
+             remaining = EXCLUDED.remaining,
+             updated_at = now()`,
+          [productId, item.totalStock, item.remainingStock]
+        );
+      } else {
+        await client.query(
+          `INSERT INTO inventory (product_id, total, remaining)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (product_id) DO NOTHING`,
+          [productId, item.totalStock, item.remainingStock]
+        );
+      }
+    }
+    for (const promo of DEFAULT_PROMOS) {
+      if (options.resetStock) {
+        await client.query(
+          `INSERT INTO promo_codes (
+             event_id, code, description, discount_type, percent_bps, amount_cents,
+             min_subtotal_exclusive_cents, valid_from_iso, valid_until_iso, max_uses, used_count, is_active
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+           ON CONFLICT (event_id, code) DO UPDATE SET
+             description = EXCLUDED.description,
+             min_subtotal_exclusive_cents = EXCLUDED.min_subtotal_exclusive_cents,
+             used_count = EXCLUDED.used_count,
+             max_uses = EXCLUDED.max_uses,
+             valid_until_iso = EXCLUDED.valid_until_iso,
+             is_active = EXCLUDED.is_active`,
+          [
+            eventId,
+            promo.code,
+            promo.description,
+            promo.discountType,
+            promo.percentBps,
+            promo.amountCents,
+            promo.minSubtotalExclusiveCents,
+            promo.validFromIso,
+            promo.validUntilIso,
+            promo.maxUses,
+            promo.usedCount,
+            promo.isActive
+          ]
+        );
+      } else {
+        await client.query(
+          `INSERT INTO promo_codes (
+             event_id, code, description, discount_type, percent_bps, amount_cents,
+             min_subtotal_exclusive_cents, valid_from_iso, valid_until_iso, max_uses, used_count, is_active
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+           ON CONFLICT (event_id, code) DO UPDATE SET
+             description = EXCLUDED.description,
+             min_subtotal_exclusive_cents = EXCLUDED.min_subtotal_exclusive_cents`,
+          [
+            eventId,
+            promo.code,
+            promo.description,
+            promo.discountType,
+            promo.percentBps,
+            promo.amountCents,
+            promo.minSubtotalExclusiveCents,
+            promo.validFromIso,
+            promo.validUntilIso,
+            promo.maxUses,
+            promo.usedCount,
+            promo.isActive
+          ]
+        );
+      }
+    }
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+function ensureBootstrapped(pool) {
+  if (!bootstrapPromise) {
+    bootstrapPromise = (async () => {
+      await runSchemaMigrations(pool);
+      await seedDatabase(pool, { resetStock: false });
+    })().catch((err) => {
+      bootstrapPromise = null;
+      throw err;
+    });
+  }
+  return bootstrapPromise;
 }
 const SELLER_EIN = "47-1928374 (501(c)(3) Tax-Exempt)";
 async function releaseExpiredInTx(client, now) {
@@ -3617,6 +3468,10 @@ class PostgresDataStore {
     try {
       await client.query("BEGIN");
       const released = await releaseExpiredInTx(client, now);
+      await client.query(
+        `DELETE FROM ticket_recovery_tokens WHERE expires_at < ($1::timestamptz - interval '24 hours')`,
+        [now.toISOString()]
+      );
       await client.query("COMMIT");
       return released;
     } catch (err) {
@@ -3879,18 +3734,17 @@ class PostgresDataStore {
       const reference = generateBookingReference();
       const bookingRes = await client.query(
         `INSERT INTO bookings (
-           reference, event_id, user_id, mode, status,
+           reference, event_id, mode, status,
            booker_full_name, booker_email, booker_email_normalized, booker_phone, booker_age,
            promo_code_id, promo_code_text,
            subtotal_cents, discount_cents, total_cents, currency,
            payment_method, idempotency_key, request_hash, hold_expires_at, confirmed_at
          )
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'USD',$16,$17,$18,$19,$20)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'USD',$15,$16,$17,$18,$19)
          RETURNING id`,
         [
           reference,
           eventRow.id,
-          input.userId,
           input.mode,
           status,
           input.booker.fullName.trim(),
@@ -4415,196 +4269,184 @@ class PostgresDataStore {
       attachments: row.attachments
     };
   }
-  async createOrRefreshOtp(params) {
+  async requestTicketRecovery(input) {
     await this.ready();
-    const norm = normalizeEmail(params.email);
-    await this.pool.query(
-      `INSERT INTO auth_otps (email_normalized, code_hash, expires_at)
-       VALUES ($1, $2, $3)`,
-      [norm, params.codeHash, params.expiresAt.toISOString()]
+    const emailNorm = normalizeEmail(input.email);
+    const matchedRows = await this.pool.query(
+      `SELECT id, reference, booker_full_name, booker_email,
+              subtotal_cents, discount_cents, total_cents, promo_code_text
+         FROM bookings
+        WHERE status = 'confirmed'
+          AND booker_email_normalized = $1
+          AND length(regexp_replace(booker_phone, '[^0-9]', '', 'g')) >= 4
+          AND right(regexp_replace(booker_phone, '[^0-9]', '', 'g'), 4) = $2
+        ORDER BY confirmed_at DESC NULLS LAST, created_at DESC`,
+      [emailNorm, input.phoneLast4]
     );
-  }
-  async ensureDefaultContributionsForUser(userId, emailNorm) {
-    const existing = await this.pool.query(
-      `SELECT COUNT(*)::text AS count FROM contributions WHERE email_normalized = $1`,
-      [emailNorm]
-    );
-    if (Number(existing.rows[0]?.count ?? "0") === 0) {
-      for (const c of SEEDED_CONTRIBUTIONS) {
-        await this.pool.query(
-          `INSERT INTO contributions (
-             user_id, email_normalized, title, organization, category,
-             amount_cents, contributed_on, summary, impact_badge
-           )
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-          [
-            userId,
-            emailNorm,
-            c.title,
-            c.organization,
-            c.category,
-            c.amountCents,
-            c.contributedOn,
-            c.summary,
-            c.impactBadge
-          ]
-        );
-      }
-    }
-  }
-  async verifyOtpAndCreateSession(params) {
-    await this.ready();
-    const norm = normalizeEmail(params.email);
-    const otpRes = await this.pool.query(
-      `UPDATE auth_otps
-          SET consumed_at = $3
-        WHERE id = (
-          SELECT id FROM auth_otps
-           WHERE email_normalized = $1
-             AND code_hash = $2
-             AND consumed_at IS NULL
-             AND expires_at > $3
-           ORDER BY created_at DESC
-           LIMIT 1
-        )
-        RETURNING id`,
-      [norm, params.codeHash, params.now.toISOString()]
-    );
-    if (otpRes.rows.length === 0) {
+    if (matchedRows.rows.length === 0) {
       return null;
     }
-    const defaultName = params.fullName?.trim() || norm.split("@")[0]?.replace(/[._-]/g, " ") || "Temple Guest";
-    const defaultPhone = params.phone?.trim() || "+1 469-555-0100";
-    const userRes = await this.pool.query(
-      `INSERT INTO users (email, email_normalized, full_name, phone)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (email_normalized) DO UPDATE SET
-         updated_at = now()
-       RETURNING id, email, full_name, phone, created_at`,
-      [params.email.trim(), norm, defaultName, defaultPhone]
-    );
-    const user = userRes.rows[0];
-    await this.pool.query(
-      `UPDATE bookings SET user_id = $1 WHERE booker_email_normalized = $2 AND user_id IS NULL`,
-      [user.id, norm]
-    );
-    await this.ensureDefaultContributionsForUser(user.id, norm);
-    await this.pool.query(
-      `INSERT INTO user_sessions (user_id, token_hash, expires_at)
-       VALUES ($1, $2, $3)`,
-      [user.id, params.sessionTokenHash, params.sessionExpiresAt.toISOString()]
-    );
+    const bookingIds = matchedRows.rows.map((r) => r.id);
+    const recoveryAccessUrl = `/ticket-access/${input.rawToken}`;
+    let simulatedSmsBody = null;
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      if (input.deliveryChannel === "email") {
+        for (const bk of matchedRows.rows) {
+          const [passRows, lineRows, invRows] = await Promise.all([
+            client.query(
+              `SELECT id, pass_code, full_name, age, age_band, selected_category,
+                      pass_kind, pass_label, valid_dates, valid_dates_display,
+                      extras_summary, guardian_name, guardian_phone
+                 FROM attendees
+                WHERE booking_id = $1
+                ORDER BY position ASC`,
+              [bk.id]
+            ),
+            client.query(
+              `SELECT product_code, label, event_date, quantity, unit_price_cents, line_total_cents
+                 FROM booking_lines
+                WHERE booking_id = $1`,
+              [bk.id]
+            ),
+            client.query(
+              `SELECT invoice_number FROM invoices WHERE booking_id = $1`,
+              [bk.id]
+            )
+          ]);
+          const invoiceNumber = invRows.rows[0]?.invoice_number ?? generateInvoiceNumber();
+          const rendered = renderConfirmationEmail({
+            bookingId: bk.id,
+            reference: bk.reference,
+            bookerName: bk.booker_full_name,
+            bookerEmail: bk.booker_email,
+            invoiceNumber,
+            subtotalCents: bk.subtotal_cents,
+            discountCents: bk.discount_cents,
+            totalCents: bk.total_cents,
+            promoCode: bk.promo_code_text,
+            passes: passRows.rows.map((p) => ({
+              attendeeId: p.id,
+              passCode: p.pass_code,
+              fullName: p.full_name,
+              age: p.age,
+              ageBand: p.age_band,
+              selectedCategory: p.selected_category,
+              passKind: p.pass_kind,
+              passLabel: p.pass_label,
+              validDates: p.valid_dates,
+              validDatesDisplay: p.valid_dates_display,
+              extrasSummary: p.extras_summary,
+              guardianName: p.guardian_name,
+              guardianPhone: p.guardian_phone
+            })),
+            lines: lineRows.rows.map((l) => ({
+              productCode: l.product_code,
+              label: l.label,
+              attendeeClientId: null,
+              familyGroupId: null,
+              eventDate: l.event_date,
+              quantity: l.quantity,
+              unitPriceCents: l.unit_price_cents,
+              lineTotalCents: l.line_total_cents
+            })),
+            recoveryAccessUrl,
+            passesDownloadUrl: `/api/tickets/access/${input.rawToken}/bookings/${bk.id}/passes.pdf`,
+            invoiceDownloadUrl: `/api/tickets/access/${input.rawToken}/bookings/${bk.id}/invoice.pdf`,
+            recoveryExpiresInMinutes: input.expiresInMinutes
+          });
+          await client.query(
+            `INSERT INTO email_outbox (
+               booking_id, to_email, from_email, subject, html_body, text_body,
+               attachments, status, simulated_message_id, sent_at
+             )
+             VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,'sent',$8,$9)
+             ON CONFLICT (booking_id) DO UPDATE SET
+               subject = EXCLUDED.subject,
+               html_body = EXCLUDED.html_body,
+               text_body = EXCLUDED.text_body,
+               attachments = EXCLUDED.attachments,
+               status = 'sent',
+               simulated_message_id = EXCLUDED.simulated_message_id,
+               sent_at = EXCLUDED.sent_at`,
+            [
+              bk.id,
+              rendered.toEmail,
+              rendered.fromEmail,
+              rendered.subject,
+              rendered.htmlBody,
+              rendered.textBody,
+              JSON.stringify(rendered.attachments),
+              generateSimulatedMessageId(),
+              input.now.toISOString()
+            ]
+          );
+        }
+      } else {
+        const refs = matchedRows.rows.map((r) => r.reference).join(", ");
+        simulatedSmsBody = `Sharad Utsav (${refs}): Download your Festival Pass & Invoice at ${recoveryAccessUrl} (expires in ${input.expiresInMinutes} min).`;
+      }
+      await client.query(
+        `INSERT INTO ticket_recovery_tokens (
+           token_hash, email_normalized, phone_last4, delivery_channel,
+           booking_ids, simulated_sms_body, expires_at, created_at
+         )
+         VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8)`,
+        [
+          input.tokenHash,
+          emailNorm,
+          input.phoneLast4,
+          input.deliveryChannel,
+          JSON.stringify(bookingIds),
+          simulatedSmsBody,
+          input.expiresAt.toISOString(),
+          input.now.toISOString()
+        ]
+      );
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+    const maskedDestination = input.deliveryChannel === "email" ? maskEmailAddress(matchedRows.rows[0].booker_email) : maskPhoneLast4(input.phoneLast4);
     return {
-      id: user.id,
-      email: user.email,
-      fullName: user.full_name,
-      phone: user.phone,
-      createdAt: user.created_at.toISOString()
+      matchedOrdersCount: matchedRows.rows.length,
+      maskedDestination,
+      simulatedSmsBody
     };
   }
-  async createDemoSession(params) {
-    await this.ready();
-    const userRes = await this.pool.query(
-      `SELECT id, email, full_name, phone, created_at
-         FROM users
-        WHERE email_normalized = $1`,
-      [DEMO_PROFILE.emailNormalized]
-    );
-    const user = userRes.rows[0];
-    await this.pool.query(
-      `UPDATE bookings SET user_id = $1 WHERE booker_email_normalized = $2 AND user_id IS NULL`,
-      [user.id, DEMO_PROFILE.emailNormalized]
-    );
-    await this.pool.query(
-      `INSERT INTO user_sessions (user_id, token_hash, expires_at)
-       VALUES ($1, $2, $3)`,
-      [user.id, params.sessionTokenHash, params.sessionExpiresAt.toISOString()]
-    );
-    return {
-      id: user.id,
-      email: user.email,
-      fullName: user.full_name,
-      phone: user.phone,
-      createdAt: user.created_at.toISOString()
-    };
-  }
-  async getUserBySessionToken(tokenHash, now) {
+  async getBookingsByRecoveryToken(tokenHash, now) {
     await this.ready();
     const res = await this.pool.query(
-      `SELECT u.id, u.email, u.full_name, u.phone, u.created_at
-         FROM user_sessions s
-         JOIN users u ON u.id = s.user_id
-        WHERE s.token_hash = $1 AND s.expires_at > $2`,
-      [tokenHash, now.toISOString()]
+      `SELECT booking_ids, expires_at
+         FROM ticket_recovery_tokens
+        WHERE token_hash = $1`,
+      [tokenHash]
     );
-    const u = res.rows[0];
-    if (!u) return null;
-    return {
-      id: u.id,
-      email: u.email,
-      fullName: u.full_name,
-      phone: u.phone,
-      createdAt: u.created_at.toISOString()
-    };
-  }
-  async deleteSession(tokenHash) {
-    await this.ready();
-    await this.pool.query(`DELETE FROM user_sessions WHERE token_hash = $1`, [tokenHash]);
-  }
-  async updateUserProfile(userId, updates) {
-    await this.ready();
-    const res = await this.pool.query(
-      `UPDATE users
-          SET full_name = $2, phone = $3, updated_at = now()
-        WHERE id = $1
-        RETURNING id, email, full_name, phone, created_at`,
-      [userId, updates.fullName.trim(), updates.phone.trim()]
-    );
-    const u = res.rows[0];
-    if (!u) throw new NotFoundError("User profile not found.");
-    return {
-      id: u.id,
-      email: u.email,
-      fullName: u.full_name,
-      phone: u.phone,
-      createdAt: u.created_at.toISOString()
-    };
-  }
-  async listBookingsForEmail(emailNormalized, now) {
-    await this.ready();
-    await this.releaseExpiredHolds(now);
-    const idsRes = await this.pool.query(
-      `SELECT id FROM bookings
-        WHERE booker_email_normalized = $1
-          AND status IN ('confirmed', 'pending_payment')
-        ORDER BY created_at DESC`,
-      [emailNormalized]
-    );
+    const row = res.rows[0];
+    if (!row) {
+      return { status: "invalid" };
+    }
+    if (row.expires_at <= now) {
+      return { status: "expired" };
+    }
     const details = await Promise.all(
-      idsRes.rows.map((r) => this.getBookingDetail(r.id, now))
+      row.booking_ids.map((id) => this.getBookingDetail(id, now))
     );
-    return details.filter((d) => d !== null);
-  }
-  async listContributionsForEmail(emailNormalized) {
-    await this.ready();
-    const res = await this.pool.query(
-      `SELECT id, title, organization, category, amount_cents,
-              contributed_on, summary, impact_badge
-         FROM contributions
-        WHERE email_normalized = $1
-        ORDER BY contributed_on DESC`,
-      [emailNormalized]
+    const confirmedBookings = details.filter(
+      (d) => d !== null && d.status === "confirmed"
     );
-    return res.rows.map((r) => ({
-      id: r.id,
-      title: r.title,
-      organization: r.organization,
-      category: r.category,
-      amountCents: r.amount_cents,
-      contributedOn: r.contributed_on,
-      summary: r.summary,
-      impactBadge: r.impact_badge
-    }));
+    if (confirmedBookings.length === 0) {
+      return { status: "invalid" };
+    }
+    return {
+      status: "ok",
+      expiresAt: row.expires_at.toISOString(),
+      bookings: confirmedBookings
+    };
   }
   async resetInventoryToDefaults() {
     await this.ready();
@@ -4628,8 +4470,7 @@ function getDefaultStore() {
   }
   return singletonStore;
 }
-const SESSION_COOKIE_NAME = "su_session";
-const SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1e3;
+const RECOVERY_TTL_MINUTES = 15;
 function toDomainBookingIntent(dto) {
   return {
     mode: dto.mode,
@@ -4669,18 +4510,7 @@ function createApp(deps = {}) {
       crossOriginEmbedderPolicy: false
     })
   );
-  app2.use(cookieParser());
   app2.use(express.json({ limit: "128kb" }));
-  app2.use(async (req, _res, next) => {
-    const rawToken = typeof req.cookies?.[SESSION_COOKIE_NAME] === "string" ? req.cookies[SESSION_COOKIE_NAME] : null;
-    if (!rawToken) {
-      req.currentUser = null;
-      next();
-      return;
-    }
-    req.currentUser = await store.getUserBySessionToken(sha256Hex(rawToken), clock.now());
-    next();
-  });
   const api = express.Router();
   api.get("/health", (_req, res) => {
     res.json({ ok: true, timestamp: clock.nowIso() });
@@ -4838,7 +4668,6 @@ function createApp(deps = {}) {
         promoCode: parsed.promoCode ?? "",
         paymentMethod: parsed.paymentMethod
       }),
-      userId: req.currentUser?.id ?? null,
       mode: parsed.mode,
       booker: parsed.booker,
       paymentMethod: parsed.paymentMethod,
@@ -4924,111 +4753,113 @@ function createApp(deps = {}) {
     }
     res.json(email);
   });
-  function setSessionCookie(res, rawToken) {
-    res.cookie(SESSION_COOKIE_NAME, rawToken, {
-      httpOnly: true,
-      sameSite: "lax",
-      secure: process.env.NODE_ENV === "production",
-      maxAge: SESSION_TTL_MS,
-      path: "/"
-    });
-  }
-  api.get("/auth/session", (req, res) => {
-    res.json({
-      authenticated: Boolean(req.currentUser),
-      user: req.currentUser ?? null
-    });
+  const ticketLookupLimiter = rateLimit({
+    windowMs: 15 * 6e4,
+    limit: 15,
+    standardHeaders: true,
+    legacyHeaders: false
   });
-  api.post("/auth/demo", async (_req, res) => {
-    const rawToken = generateSessionToken();
-    const user = await store.createDemoSession({
-      sessionTokenHash: sha256Hex(rawToken),
-      sessionExpiresAt: new Date(clock.now().getTime() + SESSION_TTL_MS)
-    });
-    setSessionCookie(res, rawToken);
-    res.json({ authenticated: true, user });
-  });
-  api.post("/auth/request-otp", async (req, res) => {
-    const parsed = parseBody(RequestOtpSchema, req.body);
-    const otpCode = generateSixDigitOtp();
-    const expiresAt = new Date(clock.now().getTime() + 10 * 60 * 1e3);
-    await store.createOrRefreshOtp({
-      email: parsed.email,
-      codeHash: sha256Hex(otpCode),
-      expiresAt,
-      fullName: parsed.fullName,
-      phone: parsed.phone
-    });
-    res.json({
-      sent: true,
-      email: parsed.email.trim(),
-      simulatedOtpCode: otpCode,
-      expiresInMinutes: 10
-    });
-  });
-  api.post("/auth/verify-otp", async (req, res) => {
-    const parsed = parseBody(VerifyOtpSchema, req.body);
-    const rawToken = generateSessionToken();
+  api.post("/tickets/lookup", ticketLookupLimiter, async (req, res) => {
+    const parsed = parseBody(FindTicketLookupRequestSchema, req.body);
     const now = clock.now();
-    const user = await store.verifyOtpAndCreateSession({
+    const rawToken = generateRecoveryToken();
+    const tokenHash = sha256Hex(rawToken);
+    const expiresAt = new Date(now.getTime() + RECOVERY_TTL_MINUTES * 60 * 1e3);
+    const recovery = await store.requestTicketRecovery({
       email: parsed.email,
-      codeHash: sha256Hex(parsed.code.trim()),
-      sessionTokenHash: sha256Hex(rawToken),
-      sessionExpiresAt: new Date(now.getTime() + SESSION_TTL_MS),
-      now,
-      fullName: parsed.fullName,
-      phone: parsed.phone
+      phoneLast4: parsed.phoneLast4,
+      deliveryChannel: parsed.deliveryChannel,
+      rawToken,
+      tokenHash,
+      expiresInMinutes: RECOVERY_TTL_MINUTES,
+      expiresAt,
+      now
     });
-    if (!user) {
-      throw new RuleViolationError("Invalid or expired verification code.", [
-        {
-          path: "code",
-          code: "INVALID_OTP",
-          message: "That 6-digit code is incorrect or has expired."
-        }
-      ]);
+    if (!recovery) {
+      throw new NotFoundError(
+        "No confirmed ticket order matched that email address and phone last 4 digits. Please check the details entered during checkout.",
+        "BOOKING_NOT_FOUND"
+      );
     }
-    setSessionCookie(res, rawToken);
-    res.json({ authenticated: true, user });
+    if (process.env.NODE_ENV !== "test") {
+      console.info(
+        `[ticket-recovery] Dispatched ${parsed.deliveryChannel.toUpperCase()} recovery link to ${recovery.maskedDestination} -> /ticket-access/${rawToken}`
+      );
+    }
+    const response = {
+      dispatched: true,
+      deliveryChannel: parsed.deliveryChannel,
+      maskedDestination: recovery.maskedDestination,
+      matchedOrdersCount: recovery.matchedOrdersCount,
+      expiresInMinutes: RECOVERY_TTL_MINUTES,
+      message: parsed.deliveryChannel === "email" ? `We triggered a fresh confirmation email with your Festival Pass and Invoice download links to ${recovery.maskedDestination}.` : `We sent a secure, temporary download link via SMS to ${recovery.maskedDestination}.`
+    };
+    res.json(response);
   });
-  api.post("/auth/logout", async (req, res) => {
-    const rawToken = typeof req.cookies?.[SESSION_COOKIE_NAME] === "string" ? req.cookies[SESSION_COOKIE_NAME] : null;
-    if (rawToken) {
-      await store.deleteSession(sha256Hex(rawToken));
+  async function resolveRecoveredBookings(rawToken) {
+    const trimmed = rawToken.trim();
+    if (!trimmed) {
+      throw new NotFoundError(
+        "This ticket download link is invalid. Please request a fresh link on Find My Ticket.",
+        "INVALID_RECOVERY_TOKEN"
+      );
     }
-    res.clearCookie(SESSION_COOKIE_NAME, { path: "/" });
-    res.status(204).send();
+    const result = await store.getBookingsByRecoveryToken(sha256Hex(trimmed), clock.now());
+    if (result.status === "invalid") {
+      throw new NotFoundError(
+        "This ticket download link is invalid. Please request a fresh link on Find My Ticket.",
+        "INVALID_RECOVERY_TOKEN"
+      );
+    }
+    if (result.status === "expired") {
+      throw new GoneError(
+        "RECOVERY_TOKEN_EXPIRED",
+        "This temporary ticket download link has expired. Please request a fresh link on Find My Ticket."
+      );
+    }
+    return {
+      expiresAt: result.expiresAt,
+      bookings: result.bookings
+    };
+  }
+  api.get("/tickets/access/:token", async (req, res) => {
+    const resolved = await resolveRecoveredBookings(req.params.token);
+    const dto = {
+      expiresAt: resolved.expiresAt,
+      bookings: resolved.bookings
+    };
+    res.json(dto);
   });
-  api.get("/me", (req, res) => {
-    if (!req.currentUser) {
-      throw new UnauthorizedError("Please sign in from the profile menu to view your details.");
+  api.get("/tickets/access/:token/bookings/:bookingId/passes.pdf", async (req, res) => {
+    const resolved = await resolveRecoveredBookings(req.params.token);
+    const detail = resolved.bookings.find((b) => b.bookingId === req.params.bookingId);
+    if (!detail) {
+      throw new NotFoundError("Booking not found for this recovery link.");
     }
-    res.json({ user: req.currentUser });
+    const attendeeIdFilter = typeof req.query.attendeeId === "string" ? req.query.attendeeId : void 0;
+    const targetPasses = attendeeIdFilter ? detail.passes.filter((p) => p.attendeeId === attendeeIdFilter) : detail.passes;
+    if (targetPasses.length === 0) {
+      throw new NotFoundError("Requested passholder not found in this booking.");
+    }
+    const pdfBuffer = await generateBoardingPassesPdf(detail, targetPasses);
+    const filename = targetPasses.length === 1 ? `Sharad-Utsav-Pass-${targetPasses[0].passCode}.pdf` : `Sharad-Utsav-Passes-${detail.reference}.pdf`;
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    res.send(pdfBuffer);
   });
-  api.patch("/me", async (req, res) => {
-    if (!req.currentUser) {
-      throw new UnauthorizedError();
+  api.get("/tickets/access/:token/bookings/:bookingId/invoice.pdf", async (req, res) => {
+    const resolved = await resolveRecoveredBookings(req.params.token);
+    const detail = resolved.bookings.find((b) => b.bookingId === req.params.bookingId);
+    if (!detail || !detail.invoice) {
+      throw new NotFoundError("Invoice not found for this recovery link.");
     }
-    const parsed = parseBody(UpdateProfileSchema, req.body);
-    const updated = await store.updateUserProfile(req.currentUser.id, parsed);
-    res.json({ user: updated });
-  });
-  api.get("/me/bookings", async (req, res) => {
-    if (!req.currentUser) {
-      throw new UnauthorizedError();
-    }
-    const list = await store.listBookingsForEmail(
-      normalizeEmail(req.currentUser.email),
-      clock.now()
+    const pdfBuffer = await generateInvoicePdf(detail);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="Invoice-${detail.invoice.invoiceNumber}.pdf"`
     );
-    res.json({ bookings: list });
-  });
-  api.get("/me/contributions", async (req, res) => {
-    if (!req.currentUser) {
-      throw new UnauthorizedError();
-    }
-    const list = await store.listContributionsForEmail(normalizeEmail(req.currentUser.email));
-    res.json({ contributions: list });
+    res.send(pdfBuffer);
   });
   api.get("/cron/maintenance", async (req, res) => {
     const cronSecret = process.env.CRON_SECRET?.trim();
