@@ -1,18 +1,17 @@
 import crypto from 'node:crypto';
-import cookieParser from 'cookie-parser';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
 import {
   BookingIntentSchema,
   CreateBookingRequestSchema,
-  RequestOtpSchema,
+  FindTicketLookupRequestSchema,
   SimulatePaymentRequestSchema,
-  UpdateProfileSchema,
-  VerifyOtpSchema,
+  type BookingDetailResponseDTO,
   type EventCatalogResponseDTO,
+  type FindTicketLookupResponseDTO,
   type QuoteResponseDTO,
-  type UserProfileDTO,
+  type TicketAccessResponseDTO,
 } from '@contract/index';
 import {
   calculateBookingQuote,
@@ -21,13 +20,13 @@ import {
   FESTIVAL_DAYS,
   formatUSD,
   getStockStatus,
-  normalizeEmail,
   type BookingIntent,
 } from '@domain/index';
 import {
   AppError,
   BadRequestError,
   ConflictError,
+  GoneError,
   NotFoundError,
   RuleViolationError,
   UnauthorizedError,
@@ -35,8 +34,7 @@ import {
 import { parseBody } from './http/parse-body';
 import { createClock, type Clock } from './lib/clock';
 import {
-  generateSessionToken,
-  generateSixDigitOtp,
+  generateRecoveryToken,
   hashRequestPayload,
   sha256Hex,
 } from './lib/reference';
@@ -45,8 +43,7 @@ import { generateInvoicePdf } from './pdf/invoice.pdf';
 import { getDefaultStore } from './store';
 import type { BookingDataStore } from './store/types';
 
-const SESSION_COOKIE_NAME = 'su_session';
-const SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const RECOVERY_TTL_MINUTES = 15;
 
 export interface AppDependencies {
   readonly store?: BookingDataStore;
@@ -55,7 +52,6 @@ export interface AppDependencies {
 
 interface RequestWithContext extends Request {
   requestId?: string;
-  currentUser?: UserProfileDTO | null;
 }
 
 function toDomainBookingIntent(dto: ReturnType<typeof BookingIntentSchema.parse>): BookingIntent {
@@ -103,23 +99,7 @@ export function createApp(deps: AppDependencies = {}): express.Express {
       crossOriginEmbedderPolicy: false,
     }),
   );
-  app.use(cookieParser());
   app.use(express.json({ limit: '128kb' }));
-
-  // Optional user session loader
-  app.use(async (req: RequestWithContext, _res: Response, next: NextFunction) => {
-    const rawToken =
-      typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
-        ? (req.cookies[SESSION_COOKIE_NAME] as string)
-        : null;
-    if (!rawToken) {
-      req.currentUser = null;
-      next();
-      return;
-    }
-    req.currentUser = await store.getUserBySessionToken(sha256Hex(rawToken), clock.now());
-    next();
-  });
 
   const api = express.Router();
 
@@ -304,7 +284,6 @@ export function createApp(deps: AppDependencies = {}): express.Express {
         promoCode: parsed.promoCode ?? '',
         paymentMethod: parsed.paymentMethod,
       }),
-      userId: req.currentUser?.id ?? null,
       mode: parsed.mode,
       booker: parsed.booker,
       paymentMethod: parsed.paymentMethod,
@@ -422,129 +401,144 @@ export function createApp(deps: AppDependencies = {}): express.Express {
     res.json(email);
   });
 
-  // Optional Auth & Profile Endpoints
-  function setSessionCookie(res: Response, rawToken: string): void {
-    res.cookie(SESSION_COOKIE_NAME, rawToken, {
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: process.env.NODE_ENV === 'production',
-      maxAge: SESSION_TTL_MS,
-      path: '/',
+  // Public "Find My Ticket" Two-Factor Lookup (Email + Last 4 Phone Digits)
+  // Security Rule: NEVER return booking IDs, passes, QR codes, or recovery tokens in this HTTP response.
+  const ticketLookupLimiter = rateLimit({
+    windowMs: 15 * 60_000,
+    limit: 15,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+
+  api.post('/tickets/lookup', ticketLookupLimiter, async (req, res) => {
+    const parsed = parseBody(FindTicketLookupRequestSchema, req.body);
+    const now = clock.now();
+    const rawToken = generateRecoveryToken();
+    const tokenHash = sha256Hex(rawToken);
+    const expiresAt = new Date(now.getTime() + RECOVERY_TTL_MINUTES * 60 * 1000);
+
+    const recovery = await store.requestTicketRecovery({
+      email: parsed.email,
+      phoneLast4: parsed.phoneLast4,
+      deliveryChannel: parsed.deliveryChannel,
+      rawToken,
+      tokenHash,
+      expiresInMinutes: RECOVERY_TTL_MINUTES,
+      expiresAt,
+      now,
     });
+
+    if (!recovery) {
+      throw new NotFoundError(
+        'No confirmed ticket order matched that email address and phone last 4 digits. Please check the details entered during checkout.',
+        'BOOKING_NOT_FOUND',
+      );
+    }
+
+    if (process.env.NODE_ENV !== 'test') {
+      console.info(
+        `[ticket-recovery] Dispatched ${parsed.deliveryChannel.toUpperCase()} recovery link to ${recovery.maskedDestination} -> /ticket-access/${rawToken}`,
+      );
+    }
+
+    const response: FindTicketLookupResponseDTO = {
+      dispatched: true,
+      deliveryChannel: parsed.deliveryChannel,
+      maskedDestination: recovery.maskedDestination,
+      matchedOrdersCount: recovery.matchedOrdersCount,
+      expiresInMinutes: RECOVERY_TTL_MINUTES,
+      message:
+        parsed.deliveryChannel === 'email'
+          ? `We triggered a fresh confirmation email with your Festival Pass and Invoice download links to ${recovery.maskedDestination}.`
+          : `We sent a secure, temporary download link via SMS to ${recovery.maskedDestination}.`,
+    };
+
+    res.json(response);
+  });
+
+  async function resolveRecoveredBookings(rawToken: string): Promise<{
+    expiresAt: string;
+    bookings: BookingDetailResponseDTO[];
+  }> {
+    const trimmed = rawToken.trim();
+    if (!trimmed) {
+      throw new NotFoundError(
+        'This ticket download link is invalid. Please request a fresh link on Find My Ticket.',
+        'INVALID_RECOVERY_TOKEN',
+      );
+    }
+
+    const result = await store.getBookingsByRecoveryToken(sha256Hex(trimmed), clock.now());
+    if (result.status === 'invalid') {
+      throw new NotFoundError(
+        'This ticket download link is invalid. Please request a fresh link on Find My Ticket.',
+        'INVALID_RECOVERY_TOKEN',
+      );
+    }
+    if (result.status === 'expired') {
+      throw new GoneError(
+        'RECOVERY_TOKEN_EXPIRED',
+        'This temporary ticket download link has expired. Please request a fresh link on Find My Ticket.',
+      );
+    }
+    return {
+      expiresAt: result.expiresAt,
+      bookings: result.bookings,
+    };
   }
 
-  api.get('/auth/session', (req: RequestWithContext, res) => {
-    res.json({
-      authenticated: Boolean(req.currentUser),
-      user: req.currentUser ?? null,
-    });
+  // Temporary Token-Protected Ticket & Invoice Access (opened from Email / SMS link)
+  api.get('/tickets/access/:token', async (req, res) => {
+    const resolved = await resolveRecoveredBookings(req.params.token);
+    const dto: TicketAccessResponseDTO = {
+      expiresAt: resolved.expiresAt,
+      bookings: resolved.bookings,
+    };
+    res.json(dto);
   });
 
-  api.post('/auth/demo', async (_req, res) => {
-    const rawToken = generateSessionToken();
-    const user = await store.createDemoSession({
-      sessionTokenHash: sha256Hex(rawToken),
-      sessionExpiresAt: new Date(clock.now().getTime() + SESSION_TTL_MS),
-    });
-    setSessionCookie(res, rawToken);
-    res.json({ authenticated: true, user });
-  });
-
-  api.post('/auth/request-otp', async (req, res) => {
-    const parsed = parseBody(RequestOtpSchema, req.body);
-    const otpCode = generateSixDigitOtp();
-    const expiresAt = new Date(clock.now().getTime() + 10 * 60 * 1000);
-
-    await store.createOrRefreshOtp({
-      email: parsed.email,
-      codeHash: sha256Hex(otpCode),
-      expiresAt,
-      fullName: parsed.fullName,
-      phone: parsed.phone,
-    });
-
-    res.json({
-      sent: true,
-      email: parsed.email.trim(),
-      simulatedOtpCode: otpCode,
-      expiresInMinutes: 10,
-    });
-  });
-
-  api.post('/auth/verify-otp', async (req, res) => {
-    const parsed = parseBody(VerifyOtpSchema, req.body);
-    const rawToken = generateSessionToken();
-    const now = clock.now();
-
-    const user = await store.verifyOtpAndCreateSession({
-      email: parsed.email,
-      codeHash: sha256Hex(parsed.code.trim()),
-      sessionTokenHash: sha256Hex(rawToken),
-      sessionExpiresAt: new Date(now.getTime() + SESSION_TTL_MS),
-      now,
-      fullName: parsed.fullName,
-      phone: parsed.phone,
-    });
-
-    if (!user) {
-      throw new RuleViolationError('Invalid or expired verification code.', [
-        {
-          path: 'code',
-          code: 'INVALID_OTP',
-          message: 'That 6-digit code is incorrect or has expired.',
-        },
-      ]);
+  api.get('/tickets/access/:token/bookings/:bookingId/passes.pdf', async (req, res) => {
+    const resolved = await resolveRecoveredBookings(req.params.token);
+    const detail = resolved.bookings.find((b) => b.bookingId === req.params.bookingId);
+    if (!detail) {
+      throw new NotFoundError('Booking not found for this recovery link.');
     }
 
-    setSessionCookie(res, rawToken);
-    res.json({ authenticated: true, user });
+    const attendeeIdFilter =
+      typeof req.query.attendeeId === 'string' ? req.query.attendeeId : undefined;
+    const targetPasses = attendeeIdFilter
+      ? detail.passes.filter((p) => p.attendeeId === attendeeIdFilter)
+      : detail.passes;
+
+    if (targetPasses.length === 0) {
+      throw new NotFoundError('Requested passholder not found in this booking.');
+    }
+
+    const pdfBuffer = await generateBoardingPassesPdf(detail, targetPasses);
+    const filename =
+      targetPasses.length === 1
+        ? `Sharad-Utsav-Pass-${targetPasses[0]!.passCode}.pdf`
+        : `Sharad-Utsav-Passes-${detail.reference}.pdf`;
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(pdfBuffer);
   });
 
-  api.post('/auth/logout', async (req, res) => {
-    const rawToken =
-      typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
-        ? (req.cookies[SESSION_COOKIE_NAME] as string)
-        : null;
-    if (rawToken) {
-      await store.deleteSession(sha256Hex(rawToken));
+  api.get('/tickets/access/:token/bookings/:bookingId/invoice.pdf', async (req, res) => {
+    const resolved = await resolveRecoveredBookings(req.params.token);
+    const detail = resolved.bookings.find((b) => b.bookingId === req.params.bookingId);
+    if (!detail || !detail.invoice) {
+      throw new NotFoundError('Invoice not found for this recovery link.');
     }
-    res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
-    res.status(204).send();
-  });
 
-  api.get('/me', (req: RequestWithContext, res) => {
-    if (!req.currentUser) {
-      throw new UnauthorizedError('Please sign in from the profile menu to view your details.');
-    }
-    res.json({ user: req.currentUser });
-  });
-
-  api.patch('/me', async (req: RequestWithContext, res) => {
-    if (!req.currentUser) {
-      throw new UnauthorizedError();
-    }
-    const parsed = parseBody(UpdateProfileSchema, req.body);
-    const updated = await store.updateUserProfile(req.currentUser.id, parsed);
-    res.json({ user: updated });
-  });
-
-  api.get('/me/bookings', async (req: RequestWithContext, res) => {
-    if (!req.currentUser) {
-      throw new UnauthorizedError();
-    }
-    const list = await store.listBookingsForEmail(
-      normalizeEmail(req.currentUser.email),
-      clock.now(),
+    const pdfBuffer = await generateInvoicePdf(detail);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="Invoice-${detail.invoice.invoiceNumber}.pdf"`,
     );
-    res.json({ bookings: list });
-  });
-
-  api.get('/me/contributions', async (req: RequestWithContext, res) => {
-    if (!req.currentUser) {
-      throw new UnauthorizedError();
-    }
-    const list = await store.listContributionsForEmail(normalizeEmail(req.currentUser.email));
-    res.json({ contributions: list });
+    res.send(pdfBuffer);
   });
 
   // Scheduled Maintenance (Cron)

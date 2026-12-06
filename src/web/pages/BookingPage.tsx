@@ -1,5 +1,5 @@
 import React, { useEffect } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { cents, EVENT_METADATA, formatUSD } from '@domain/index';
 import { fetchBookingDetail } from '../api/endpoints';
 import { Footer } from '../components/layout/Footer';
@@ -9,7 +9,6 @@ import { GroupBookingBuilder } from '../features/booking/components/GroupBooking
 import { IndividualForm } from '../features/booking/components/IndividualForm';
 import { useQuoteSync } from '../features/booking/hooks/useQuoteSync';
 import { useBookingStore } from '../features/booking/store/booking-store';
-import { useAuthStore } from '../stores/auth-store';
 import { useCatalogStore } from '../stores/catalog-store';
 import { SegmentedControl, type SegmentedOption } from '../ui/SegmentedControl';
 
@@ -29,31 +28,14 @@ const BOOKING_MODES: readonly SegmentedOption<'individual' | 'group'>[] = [
 export function BookingPage(): React.ReactElement {
   const [searchParams, setSearchParams] = useSearchParams();
   const loadCatalog = useCatalogStore((s) => s.loadCatalog);
-  const user = useAuthStore((s) => s.user);
 
-  const {
-    draft,
-    quoteState,
-    setMode,
-    prefillBookerFromProfile,
-    openConfirmedModal,
-  } = useBookingStore();
+  const { draft, quoteState, setMode, openConfirmedModal } = useBookingStore();
 
   useQuoteSync();
 
   useEffect(() => {
     void loadCatalog();
   }, [loadCatalog]);
-
-  useEffect(() => {
-    if (user) {
-      prefillBookerFromProfile({
-        fullName: user.fullName,
-        email: user.email,
-        phone: user.phone,
-      });
-    }
-  }, [user, prefillBookerFromProfile]);
 
   // Returning from /pay/:bookingId -> /book?bookingId=...&payment=success re-opens BookNowModal in confirmed state.
   useEffect(() => {
@@ -95,8 +77,15 @@ export function BookingPage(): React.ReactElement {
             </p>
             <h1 className="mt-2 font-serif text-4xl text-cream sm:text-5xl">Book tickets</h1>
             <p className="mt-2 max-w-xl text-sm leading-relaxed text-white/65">
-              Choose whether you are booking for yourself or for a group. Ages are counted on 10
-              December 2026.
+              Choose whether you are booking for yourself or for a group. No account is required—we
+              email your pass and invoice right after payment. Already booked?{' '}
+              <Link
+                to="/find-ticket"
+                className="font-medium text-bright-gold underline-offset-4 hover:underline"
+              >
+                Find my ticket
+              </Link>
+              .
             </p>
           </div>
 
